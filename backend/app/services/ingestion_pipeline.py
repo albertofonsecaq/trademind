@@ -5,7 +5,7 @@ Flow by content_type:
   text / video_transcript → relevance filter (Haiku) → distillation (Sonnet) → embed
   image                   → vision (Sonnet, combined extraction+relevance) → distillation → embed
   video                   → keyframe extraction → vision per frame → combine → distillation → embed
-  url                     → fetch content → treat as text from here
+  url                     → fetch content → treat as text from here; a PDF/PPTX link as a document
   document                → extract sections → each section as text, its own evidence
 
 All LLM/embedding/transcription calls log usage_events.
@@ -320,6 +320,8 @@ async def _process_url(db: AsyncSession, msg: RawMessage, topic_scope: str) -> E
         return await _process_youtube_link(db, msg, video_id, topic_scope)
 
     fetched = await url_service.extract(url)
+    if isinstance(fetched, url_service.LinkedDocument):
+        return await _process_linked_document(db, msg, fetched, topic_scope)
     if not fetched:
         return None
 
@@ -344,6 +346,27 @@ async def _process_url(db: AsyncSession, msg: RawMessage, topic_scope: str) -> E
 
     await judge_link(db, item, msg, topic_scope)
     return item
+
+
+async def _process_linked_document(
+    db: AsyncSession, msg: RawMessage, document: url_service.LinkedDocument, topic_scope: str
+) -> EvidenceItem | None:
+    """
+    A link to a PDF or PowerPoint file (#162): read like a posted document, its
+    sections under the link's own id, "...:url:{i}:document:section_{n}".
+    The file was downloaded for this alone, so it goes once it has been read.
+    """
+    try:
+        return await process_document(
+            db, dataclasses.replace(msg, stable_id=f"{msg.stable_id}:document"),
+            document.path, topic_scope,
+            mime_type=document.mime_type, file_name=document.file_name,
+        )
+    finally:
+        try:
+            os.unlink(document.path)
+        except OSError:
+            pass
 
 
 async def judge_link(
