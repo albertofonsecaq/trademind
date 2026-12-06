@@ -260,7 +260,7 @@ async def _backfill(rows, error, monkeypatch, *, messages=()):
         lambda source: _Connector(error, messages=messages),
     )
 
-    async def _ingested(db, msg, topic_scope):
+    async def _ingested(db, msg, topic_scope, **_):
         return SimpleNamespace(id=uuid.uuid4())      # no model calls in here
 
     monkeypatch.setattr(ingestion_pipeline, "process_message", _ingested)

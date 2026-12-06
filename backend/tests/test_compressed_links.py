@@ -83,7 +83,7 @@ class TestContentWithANulByte:
         # The title goes into source_metadata, and JSONB refuses NUL as text does.
         url = "https://example.com/ecb-decision"
 
-        async def _extract(u):
+        async def _extract(u, *, documents=False):
             return {"url": u, "title": "ECB\x00 decision", "text": _ARTICLE}
 
         monkeypatch.setattr(ingestion_pipeline.url_service, "extract", _extract)

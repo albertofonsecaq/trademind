@@ -158,12 +158,12 @@ def backfill(monkeypatch):
     return run
 
 
-async def _ok(db, msg, topic_scope):
+async def _ok(db, msg, topic_scope, **_):
     return SimpleNamespace(id=uuid.uuid4())
 
 
 def _fails_from(nth: int, exc):
-    async def process(db, msg, topic_scope):
+    async def process(db, msg, topic_scope, **_):
         if int(msg.stable_id.rsplit(":", 1)[1]) >= nth:
             raise exc
         return SimpleNamespace(id=uuid.uuid4())
@@ -313,7 +313,7 @@ class TestWhatTheAbortedRowSays:
         return _status_error(anthropic.BadRequestError, 400, USAGE_LIMIT)
 
     async def test_names_the_failure_that_stopped_it_not_the_first_one(self, backfill, fatal):
-        async def process(db, msg, topic_scope):
+        async def process(db, msg, topic_scope, **_):
             n = int(msg.stable_id.rsplit(":", 1)[1])
             if n == 1:
                 raise RuntimeError("image exceeds 5 MB")       # unrelated, non-fatal

@@ -306,8 +306,14 @@ async def keep_picture(db: AsyncSession, item: EvidenceItem, image_bytes: bytes,
     return True
 
 
-async def _process_url(db: AsyncSession, msg: RawMessage, topic_scope: str) -> EvidenceItem | None:
-    """URL: fetch content, then run through text pipeline."""
+async def _process_url(
+    db: AsyncSession, msg: RawMessage, topic_scope: str, *, read_documents: bool = False
+) -> EvidenceItem | None:
+    """
+    URL: fetch content, then run through text pipeline. A link to a document is
+    read as one only for a source that reads documents (#162); for any other it
+    is skipped, as it was before.
+    """
     meta = msg.metadata or {}
     url = meta.get("url")
     if not url:
@@ -319,7 +325,7 @@ async def _process_url(db: AsyncSession, msg: RawMessage, topic_scope: str) -> E
             return None
         return await _process_youtube_link(db, msg, video_id, topic_scope)
 
-    fetched = await url_service.extract(url)
+    fetched = await url_service.extract(url, documents=read_documents)
     if isinstance(fetched, url_service.LinkedDocument):
         return await _process_linked_document(db, msg, fetched, topic_scope)
     if not fetched:
@@ -663,18 +669,23 @@ async def process_message(
     db: AsyncSession,
     msg: RawMessage,
     topic_scope: str,
+    *,
+    read_documents: bool = False,
 ) -> EvidenceItem | None:
     """
     Route a raw message through the correct pipeline branch based on content_type.
     Returns the created EvidenceItem, or None if skipped.
     Does NOT commit — caller is responsible.
+
+    `read_documents` is the source's `document` filter (reads_documents): a
+    link to a document is read only with it.
     """
     try:
         if msg.fetch_failure is not None:
             # Its connector could not fetch its content: recorded by the caller
             # as a failed message, which a refusal makes wait (#125, #126).
             raise msg.fetch_failure
-        return await _route(db, msg, topic_scope)
+        return await _route(db, msg, topic_scope, read_documents)
     finally:
         # The connector downloaded it before the pipeline saw it: a duplicate
         # skipped here used to leave its file behind, once per backfilled video (#97).
@@ -682,7 +693,7 @@ async def process_message(
 
 
 async def process_in_savepoint(
-    db: AsyncSession, msg: RawMessage, topic_scope: str
+    db: AsyncSession, msg: RawMessage, topic_scope: str, *, read_documents: bool = False
 ) -> EvidenceItem | None:
     """
     process_message in a savepoint of its own, so a failed message undoes only
@@ -696,7 +707,7 @@ async def process_in_savepoint(
     partly: SectionsFailed | None = None
     async with db.begin_nested():
         try:
-            item = await process_message(db, msg, topic_scope)
+            item = await process_message(db, msg, topic_scope, read_documents=read_documents)
         except SectionsFailed as e:
             partly = e
     if partly is not None:
@@ -720,7 +731,9 @@ def discard_download(msg: RawMessage) -> None:
                 pass
 
 
-async def _route(db: AsyncSession, msg: RawMessage, topic_scope: str) -> EvidenceItem | None:
+async def _route(
+    db: AsyncSession, msg: RawMessage, topic_scope: str, read_documents: bool = False
+) -> EvidenceItem | None:
     # Pre-pipeline cost (Whisper, in the YouTube connector) is logged before
     # anything can return: the call already happened upstream to produce this
     # message, so it is owed even if the message turns out to be a duplicate we
@@ -751,7 +764,7 @@ async def _route(db: AsyncSession, msg: RawMessage, topic_scope: str) -> Evidenc
     if ct == "image":
         return await _process_image(db, msg, topic_scope)
     if ct == "url":
-        return await _process_url(db, msg, topic_scope)
+        return await _process_url(db, msg, topic_scope, read_documents=read_documents)
     if ct == "video":
         return await _process_video(db, msg, topic_scope)
     if ct == "document":
@@ -802,10 +815,19 @@ def _content_type_allowed(msg: RawMessage, filters: dict) -> bool:
         "image": "image", "url": "url", "video": "video", "document": "document",
     }
     key = mapping.get(msg.content_type, "text")
-    # A source saved before documents existed has no `document` key, and for it
-    # documents are off, as the connector reads it (#161). The other keys keep
-    # their old default: a YouTube source's filters may not name `video`.
-    return bool(filters.get(key, key != "document"))
+    if key == "document":
+        return reads_documents(filters)
+    # The other keys keep their old default: a YouTube source's filters may not name `video`.
+    return bool(filters.get(key, True))
+
+
+def reads_documents(filters: dict) -> bool:
+    """
+    Whether a source reads documents, posted or linked to (#161, #162). A source
+    saved before documents existed has no `document` key, and for it they are
+    off, as the connector reads it.
+    """
+    return bool(filters.get("document", False))
 
 
 @dataclass(frozen=True)
@@ -853,7 +875,9 @@ async def run_fetch_pipeline(
     try:
         # What failed before comes first, so a fixed bug's casualties are picked
         # back up before anything new is fetched (#96, ADR 0005).
-        retried, retry_failed = await _retry_failed_messages(db, connector, source_id, topic_scope)
+        retried, retry_failed = await _retry_failed_messages(
+            db, connector, source_id, topic_scope, read_documents=reads_documents(filters)
+        )
         count += retried
         failed += retry_failed
 
@@ -870,7 +894,9 @@ async def run_fetch_pipeline(
                 # loaded object, including the SourceConfig rows our caller is still
                 # iterating, which then blow up on attribute access (#2). A savepoint
                 # undoes only this message.
-                item = await process_in_savepoint(db, msg, topic_scope)
+                item = await process_in_savepoint(
+                    db, msg, topic_scope, read_documents=reads_documents(filters)
+                )
                 if item:
                     count += 1
             except IntegrityError:
@@ -931,7 +957,8 @@ async def run_fetch_pipeline(
 
 
 async def _retry_failed_messages(
-    db: AsyncSession, connector, source_id: uuid.UUID, topic_scope: str
+    db: AsyncSession, connector, source_id: uuid.UUID, topic_scope: str,
+    *, read_documents: bool = False,
 ) -> tuple[int, int]:
     """
     Fetch each of a source's recorded failures again and process it.
@@ -969,7 +996,7 @@ async def _retry_failed_messages(
         row_failed = False
         for msg in msgs:
             try:
-                item = await process_in_savepoint(db, msg, topic_scope)
+                item = await process_in_savepoint(db, msg, topic_scope, read_documents=read_documents)
             except IntegrityError:
                 # Stored by something else between the duplicate check and the insert.
                 continue

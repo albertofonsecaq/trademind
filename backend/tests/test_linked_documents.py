@@ -64,10 +64,16 @@ def _evidence(db: FakeSession) -> list[EvidenceItem]:
 
 @pytest.fixture
 def downloads(tmp_path, monkeypatch):
-    """url_service.extract faked: a link downloads the fixture it names to a temp file."""
+    """
+    url_service.extract faked: a link downloads the fixture it names to a temp
+    file, when documents are asked for; otherwise it is skipped, as url_service
+    skips it.
+    """
     made: list[Path] = []
 
-    async def _extract(url):
+    async def _extract(url, *, documents=False):
+        if not documents:
+            return None
         name = url.rsplit("/", 1)[-1]
         path = tmp_path / f"download-{len(made)}"
         shutil.copy(DOCUMENTS / name, path)
@@ -85,7 +91,7 @@ class TestALinkedDocumentBecomesEvidenceSectionBySection:
         db = FakeSession()
 
         item = await ingestion_pipeline.process_message(
-            db, _link("https://example.com/files/report.pdf"), "stocks"
+            db, _link("https://example.com/files/report.pdf"), "stocks", read_documents=True
         )
 
         items = _evidence(db)
@@ -103,7 +109,7 @@ class TestALinkedDocumentBecomesEvidenceSectionBySection:
 
     async def test_the_downloaded_file_is_deleted(self, downloads):
         await ingestion_pipeline.process_message(
-            FakeSession(), _link("https://example.com/deck.pptx"), "stocks"
+            FakeSession(), _link("https://example.com/deck.pptx"), "stocks", read_documents=True
         )
 
         (path,) = downloads
@@ -116,13 +122,71 @@ class TestALinkedDocumentBecomesEvidenceSectionBySection:
 
         with pytest.raises(DocumentNotExtractable) as failure:
             await ingestion_pipeline.process_message(
-                db, _link("https://example.com/scanned.pdf"), "stocks"
+                db, _link("https://example.com/scanned.pdf"), "stocks", read_documents=True
             )
 
         assert failure.value.reason == FailureReason.NO_TEXT_LAYER
         assert _evidence(db) == []
         (path,) = downloads
         assert not path.exists()
+
+
+class TestTheDocumentFilterDecides:
+    """A link to a document is read only by a source whose `document` filter is on, not by its `url` one."""
+
+    @pytest.fixture
+    def fetch(self, monkeypatch):
+        from types import SimpleNamespace
+
+        async def run(filters: dict, link: RawMessage) -> FakeSession:
+            class _Connector:
+                async def fetch_new(self, position):
+                    yield link
+
+                def repaired_position(self):
+                    return None
+
+            monkeypatch.setattr(ingestion_pipeline, "_build_connector", lambda source: _Connector())
+            source = SimpleNamespace(
+                id=link.source_config_id, content_filters=filters,
+                last_fetched_id=None, last_fetched_item_at=None, platform_connection_id=uuid.uuid4(),
+            )
+            db = FakeSession()
+            await ingestion_pipeline.run_fetch_pipeline(
+                db, source=source, workspace=SimpleNamespace(topic_scope="stocks")
+            )
+            return db
+
+        return run
+
+    @pytest.mark.parametrize("filters", [
+        {"url": True},                      # a source saved before documents: off
+        {"url": True, "document": False},
+    ])
+    async def test_off_the_link_is_skipped_as_before(self, downloads, fetch, filters):
+        db = await fetch(filters, _link("https://example.com/files/report.pdf"))
+
+        assert _evidence(db) == []
+        assert downloads == []
+
+    async def test_on_the_link_is_read(self, downloads, fetch):
+        db = await fetch({"url": True, "document": True}, _link("https://example.com/files/report.pdf"))
+
+        assert {e.type for e in _evidence(db)} == {"document"}
+
+    async def test_a_page_is_read_whatever_it_says(self, fetch, monkeypatch):
+        asked: list = []
+
+        async def _extract(url, *, documents=False):
+            asked.append(documents)
+            return {"url": url, "title": "ECB decision", "text": _ARTICLE}
+
+        monkeypatch.setattr(ingestion_pipeline.url_service, "extract", _extract)
+
+        db = await fetch({"url": True}, _link("https://example.com/ecb"))
+
+        assert [e.type for e in _evidence(db)] == ["url"]
+        assert asked == [False]
 
 
 # ── url_service, against a site on the loopback interface ────────────────────
@@ -175,7 +239,7 @@ class TestALinkToADocumentIsDownloaded:
         routes, _, base = site
         routes["/files/report.pdf"] = (PDF, _fixture_bytes("report.pdf"), True)
 
-        fetched = await url_service.extract(f"{base}/files/report.pdf")
+        fetched = await url_service.extract(f"{base}/files/report.pdf", documents=True)
 
         assert isinstance(fetched, url_service.LinkedDocument)
         assert fetched.file_name == "report.pdf"
@@ -186,7 +250,7 @@ class TestALinkToADocumentIsDownloaded:
         routes, _, base = site
         routes["/deck.pptx"] = ("application/octet-stream", _fixture_bytes("deck.pptx"), True)
 
-        fetched = await url_service.extract(f"{base}/deck.pptx")
+        fetched = await url_service.extract(f"{base}/deck.pptx", documents=True)
 
         assert isinstance(fetched, url_service.LinkedDocument)
         assert fetched.file_name == "deck.pptx"
@@ -197,7 +261,7 @@ class TestALinkToADocumentIsDownloaded:
         routes, _, base = site
         routes["/download?id=7"] = (mime, b"%PDF-1.4 not really", True)
 
-        fetched = await url_service.extract(f"{base}/download?id=7")
+        fetched = await url_service.extract(f"{base}/download?id=7", documents=True)
 
         assert isinstance(fetched, url_service.LinkedDocument)
         assert Path(fetched.path).read_bytes() == b"%PDF-1.4 not really"
@@ -206,7 +270,7 @@ class TestALinkToADocumentIsDownloaded:
         routes, _, base = site
         routes["/report.pdf"] = ("text/html; charset=utf-8", _PAGE.encode(), True)
 
-        fetched = await url_service.extract(f"{base}/report.pdf")
+        fetched = await url_service.extract(f"{base}/report.pdf", documents=True)
 
         assert fetched["title"] == "ECB decision"
 
@@ -215,8 +279,37 @@ class TestALinkToADocumentIsDownloaded:
         routes, requested, base = site
         routes[path] = ("application/octet-stream", b"x" * 10, True)
 
+        assert await url_service.extract(f"{base}{path}", documents=True) is None
+        assert requested == []
+
+
+class TestNotAskedForDocuments:
+    """A source that does not read documents skips a link to one, as before #162, without downloading it."""
+
+    @pytest.mark.parametrize("path", ["/files/report.pdf", "/deck.pptx"])
+    async def test_a_document_link_by_its_name_is_skipped_without_a_request(self, site, path):
+        routes, requested, base = site
+        routes[path] = (PDF, _fixture_bytes("report.pdf"), True)
+
         assert await url_service.extract(f"{base}{path}") is None
         assert requested == []
+
+    async def test_a_link_answering_with_a_document_is_skipped_without_downloading_it(
+        self, site, tmp_path
+    ):
+        routes, _, base = site
+        routes["/download?id=7"] = (PDF, _fixture_bytes("report.pdf"), True)
+
+        assert await url_service.extract(f"{base}/download?id=7") is None
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_a_page_is_still_read(self, site):
+        routes, _, base = site
+        routes["/ecb"] = ("text/html; charset=utf-8", _PAGE.encode(), True)
+
+        fetched = await url_service.extract(f"{base}/ecb")
+
+        assert fetched["title"] == "ECB decision"
 
 
 class TestTheSizeCapHoldsWhileDownloading:
@@ -229,7 +322,7 @@ class TestTheSizeCapHoldsWhileDownloading:
         routes["/big.pdf"] = (PDF, b"x" * 5000, True)
 
         with pytest.raises(DocumentNotExtractable) as failure:
-            await url_service.extract(f"{base}/big.pdf")
+            await url_service.extract(f"{base}/big.pdf", documents=True)
 
         assert failure.value.reason == FailureReason.TOO_BIG
         assert "big.pdf" in str(failure.value)
@@ -240,7 +333,7 @@ class TestTheSizeCapHoldsWhileDownloading:
         routes["/big.pdf"] = (PDF, b"x" * 50_000, False)
 
         with pytest.raises(DocumentNotExtractable) as failure:
-            await url_service.extract(f"{base}/big.pdf")
+            await url_service.extract(f"{base}/big.pdf", documents=True)
 
         assert failure.value.reason == FailureReason.TOO_BIG
         assert list(tmp_path.iterdir()) == []     # the part downloaded is gone
@@ -249,6 +342,6 @@ class TestTheSizeCapHoldsWhileDownloading:
         routes, _, base = site
         routes["/edge.pdf"] = (PDF, b"x" * 1000, False)
 
-        fetched = await url_service.extract(f"{base}/edge.pdf")
+        fetched = await url_service.extract(f"{base}/edge.pdf", documents=True)
 
         assert Path(fetched.path).stat().st_size == 1000

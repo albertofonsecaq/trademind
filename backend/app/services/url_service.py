@@ -6,6 +6,8 @@ Falls back to BeautifulSoup paragraph extraction if readability fails.
 A link to a PDF or PowerPoint file — by its extension, or by the type its
 response declares — is downloaded instead, under DOCUMENT_MAX_BYTES, and
 returned as a LinkedDocument for the pipeline to read like a posted one (#162).
+Only when the caller asks for documents: a source whose `document` filter is
+off skips such a link, as before #162, without downloading it.
 
 Returns None on fetch errors, other binary content, or non-HTML responses.
 """
@@ -49,13 +51,17 @@ class LinkedDocument:
     file_name: str
 
 
-def _is_skippable(url: str) -> bool:
+_DOCUMENT_EXTENSIONS = {".pdf", ".pptx"}
+
+
+def _is_skippable(url: str, documents: bool) -> bool:
     try:
         parsed = urlparse(url)
         if parsed.scheme in _SKIP_SCHEMES:
             return True
         path = parsed.path.lower()
-        return any(path.endswith(ext) for ext in _SKIP_EXTENSIONS)
+        skipped = _SKIP_EXTENSIONS if documents else _SKIP_EXTENSIONS | _DOCUMENT_EXTENSIONS
+        return any(path.endswith(ext) for ext in skipped)
     except Exception:
         return True
 
@@ -63,10 +69,10 @@ def _is_skippable(url: str) -> bool:
 _DOWNLOAD_CHUNK = 64 * 1024
 
 
-def _extract_sync(url: str) -> dict | LinkedDocument | None:
+def _extract_sync(url: str, documents: bool) -> dict | LinkedDocument | None:
     import requests
 
-    if _is_skippable(url):
+    if _is_skippable(url, documents):
         return None
 
     try:
@@ -92,7 +98,8 @@ def _extract_sync(url: str) -> dict | LinkedDocument | None:
         is_page = "text/html" in content_type or "application/xhtml" in content_type
         if not is_page:
             name = _file_name(resp.url or url)
-            if document_service.document_kind(content_type, name) is None:
+            # Not asked for documents: closed unread, as any other file is.
+            if not documents or document_service.document_kind(content_type, name) is None:
                 return None
             return _download(resp, name, content_type)
 
@@ -202,12 +209,19 @@ def looks_garbled(text: str) -> bool:
     return junk / len(text) > _GARBLED_SHARE
 
 
-async def extract(url: str) -> dict | None:
+async def extract(url: str, *, documents: bool = False) -> dict | LinkedDocument | None:
     """
-    Async wrapper. Returns {url, title, text} or None.
-    Run synchronous HTTP/parsing in a thread pool.
+    What a link holds: a page as {url, title, text}, or None for a link
+    with nothing to read here.
+
+    With `documents`, a link to a PDF or PowerPoint file is downloaded and
+    handed back as a LinkedDocument, whose file the caller deletes; or it
+    raises DocumentNotExtractable, too big or cut short. Without it, such a
+    link is None like any other file.
+
+    Runs the synchronous HTTP and parsing in a thread pool.
     """
-    return await asyncio.get_event_loop().run_in_executor(None, _extract_sync, url)
+    return await asyncio.get_event_loop().run_in_executor(None, _extract_sync, url, documents)
 
 
 _YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}

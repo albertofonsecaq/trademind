@@ -660,7 +660,9 @@ async def _run_backfill_bg(job_id: uuid.UUID):
     import logging
     log = logging.getLogger(__name__)
     from sqlalchemy.orm import selectinload
-    from app.services.ingestion_pipeline import process_in_savepoint, _build_connector, _content_type_allowed, _log_failure
+    from app.services.ingestion_pipeline import (
+        process_in_savepoint, reads_documents, _build_connector, _content_type_allowed, _log_failure,
+    )
 
     async with AsyncSessionLocal() as db:
         job_result = await db.execute(select(BackfillJob).where(BackfillJob.id == job_id))
@@ -727,7 +729,9 @@ async def _run_backfill_bg(job_id: uuid.UUID):
                 try:
                     # Savepoint per message — a session rollback would expire the
                     # job and source rows this loop still depends on.
-                    item = await process_in_savepoint(db, msg, topic_scope)
+                    item = await process_in_savepoint(
+                        db, msg, topic_scope, read_documents=reads_documents(filters)
+                    )
                     if item:
                         count += 1
                         # Stored now: a failure recorded for it earlier, given up
