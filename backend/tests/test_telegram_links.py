@@ -744,6 +744,44 @@ class TestARetriedTranscriptCutDifferently:
         assert transcription == [Decimal("0.066")]
 
 
+class TestAChunkThatCollidesOnInsert:
+    """
+    An IntegrityError on a chunk was always skipped as "stored by something
+    else": true only if it now is. Otherwise it is a failed chunk like any other.
+    """
+
+    def _colliding(self, monkeypatch, db, *, stored_by_another: bool):
+        from sqlalchemy.exc import IntegrityError
+
+        async def _distill(db_, item, msg, text, lang):
+            if item.stable_id == _CHUNKS[1]:
+                if stored_by_another:
+                    db.held.append(item.stable_id)
+                raise IntegrityError("INSERT", {}, Exception("violates check constraint"))
+
+        monkeypatch.setattr(ingestion_pipeline, "_distill_and_embed", _distill)
+        monkeypatch.setattr(youtube_transcript.settings, "YOUTUBE_CHUNK_SECONDS", 300)
+
+    async def test_one_not_stored_after_all_is_a_failed_chunk(self, videos, monkeypatch):
+        videos["captions"][_VIDEO] = _captions(12)
+        db = _Workspace()
+        self._colliding(monkeypatch, db, stored_by_another=False)
+
+        with pytest.raises(ingestion_pipeline.ChunksFailed) as failure:
+            await ingestion_pipeline.process_message(db, _link(_WATCH), "forex")
+
+        assert "(chunk_1)" in str(failure.value)
+
+    async def test_one_stored_by_something_else_is_skipped(self, videos, monkeypatch):
+        videos["captions"][_VIDEO] = _captions(12)
+        db = _Workspace()
+        self._colliding(monkeypatch, db, stored_by_another=True)
+
+        item = await ingestion_pipeline.process_message(db, _link(_WATCH), "forex")
+
+        assert item.stable_id == _CHUNKS[0]
+
+
 @pytest.mark.db
 class TestTheHeldCheckAgainstARealDatabase:
     """

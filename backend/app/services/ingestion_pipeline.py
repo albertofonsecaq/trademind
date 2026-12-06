@@ -543,8 +543,13 @@ async def _process_youtube_link(
         try:
             async with db.begin_nested():
                 item = await process_message(db, chunk, topic_scope)
-        except IntegrityError:
-            # Stored by something else between the duplicate check and the insert.
+        except IntegrityError as e:
+            if await _is_duplicate(db, msg.workspace_id, chunk.stable_id):
+                # Stored by something else between the duplicate check and the insert.
+                continue
+            # Any other violated constraint is this chunk's failure (#166).
+            log.error("Pipeline error for %s: %s", chunk.stable_id, e, exc_info=True)
+            failures.append((chunk.stable_id, e))
             continue
         except Exception as e:
             if is_fatal_for_run(e):
