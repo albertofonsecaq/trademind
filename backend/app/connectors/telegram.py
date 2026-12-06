@@ -226,6 +226,11 @@ class TelegramConnector(BaseConnector):
                 failure = ContentUnavailable(
                     f"Document {file_name} could not be downloaded: {type(e).__name__}: {e}"
                 )
+            except BaseException:
+                # Cancelled mid-download, the poller shutting down: the part
+                # written is not left behind, and the cancellation goes on.
+                os.unlink(tmp.name)
+                raise
             else:
                 meta["document_path"] = tmp.name
 

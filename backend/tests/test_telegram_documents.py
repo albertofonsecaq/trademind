@@ -459,6 +459,26 @@ class TestTheConnectorHandsOverADocument:
         (download,) = c.fake_client.downloads
         assert not Path(download).exists()
 
+    async def test_a_download_cancelled_halfway_leaves_no_file(self):
+        import asyncio
+
+        msg = _telegram_document(42, "report.pdf", PDF, size=2000)
+        c = _connector({"document": True}, [msg], {})
+        started: list[str] = []
+
+        async def _cancelled(media, path):
+            started.append(path)
+            Path(path).write_bytes(b"%PDF-1.4 half of it")
+            raise asyncio.CancelledError     # the poller shutting down mid-download
+
+        c.fake_client.download_media = _cancelled
+
+        with pytest.raises(asyncio.CancelledError):
+            await _fetched(c)
+
+        (download,) = started
+        assert not Path(download).exists()
+
 
 class TestTheConnectorFetchesADocumentAgain:
     async def test_hands_back_the_document_asked_for(self):
