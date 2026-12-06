@@ -287,6 +287,85 @@ class TestADocumentThatCannotBeReadIsAFailedMessage:
         assert failure.value.reason == FailureReason.TOO_MANY_PAGES
 
 
+class TestRelevanceReadsTheWholeSection:
+    """
+    The relevance check reads at most 1500 characters of what it is given, and a
+    section can hold twenty times that: a section is judged window by window,
+    on topic if any window is.
+    """
+
+    _FILLER = "The committee met and discussed the agenda for next year. " * 30   # ~1800 chars
+
+    @pytest.fixture
+    def relevance(self, monkeypatch):
+        """On topic for text naming AAPL; every text it was shown, which must fit what it reads."""
+        shown: list[str] = []
+
+        async def _on_topic(text, topic_scope):
+            shown.append(text)
+            if "AAPL" in text:
+                return True, "about a stock", {"input_tokens": 10, "output_tokens": 2}
+            return False, "not about trading", {"input_tokens": 10, "output_tokens": 2}
+
+        monkeypatch.setattr(ingestion_pipeline.relevance_service, "is_on_topic", _on_topic)
+        return shown
+
+    def _deck(self, tmp_path: Path, text: str) -> str:
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        deck = Presentation()
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        slide.shapes.add_textbox(Inches(1), Inches(1), Inches(8), Inches(5)).text_frame.text = text
+        path = tmp_path / "minutes.pptx"
+        deck.save(path)
+        return str(path)
+
+    async def test_trading_content_past_the_first_window_is_found(self, tmp_path, relevance, usage_log):
+        text = self._FILLER * 2 + "AAPL breaks out above 190 on volume."
+        item = await ingestion_pipeline.process_message(
+            FakeSession(), _document(self._deck(tmp_path, text), "minutes.pptx", PPTX), "stocks"
+        )
+
+        assert item.is_on_topic is True
+        assert item.relevance_reason == "about a stock"
+        assert all(len(shown) <= 1500 for shown in relevance)
+        assert "AAPL" in relevance[-1]
+        assert len(relevance) == 3
+        assert [e.task_type for e in usage_log.added] == ["relevance_filter"] * 3
+
+    async def test_it_stops_at_the_first_window_on_topic(self, tmp_path, relevance, usage_log):
+        text = "AAPL breaks out above 190 on volume. " + self._FILLER * 2
+
+        item = await ingestion_pipeline.process_message(
+            FakeSession(), _document(self._deck(tmp_path, text), "minutes.pptx", PPTX), "stocks"
+        )
+
+        assert item.is_on_topic is True
+        assert len(relevance) == 1
+
+    async def test_a_section_with_nothing_on_topic_is_judged_off_topic(self, tmp_path, relevance):
+        item = await ingestion_pipeline.process_message(
+            FakeSession(), _document(self._deck(tmp_path, self._FILLER * 2), "minutes.pptx", PPTX), "stocks"
+        )
+
+        assert item.is_on_topic is False
+        assert item.relevance_reason == "not about trading"
+        assert len(relevance) == 3
+
+    async def test_a_text_message_is_judged_as_before_in_one_call(self, relevance):
+        text = self._FILLER * 2 + "AAPL breaks out above 190 on volume."
+        message = RawMessage(
+            stable_id="telegram:@chan:43", source_config_id=uuid.uuid4(), workspace_id=uuid.uuid4(),
+            text=text, author="someone", channel="@chan", timestamp=_NOON,
+            source_type="telegram", content_type="text",
+        )
+
+        await ingestion_pipeline.process_message(FakeSession(), message, "stocks")
+
+        assert relevance == [text]
+
+
 class TestProcessDocumentIsTheOneWayIn:
     """What a link to a document (#162) will call with the file it downloaded."""
 

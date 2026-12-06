@@ -28,9 +28,14 @@ _SYSTEM = (
 )
 
 
+# What the check reads of the text it is given; the rest is not looked at.
+MAX_CHARS = 1500
+
+
 async def is_on_topic(text: str, topic_scope: str) -> tuple[bool, str, dict]:
     """
-    Returns (on_topic, reason, token_counts).
+    Returns (on_topic, reason, token_counts), judged on the first MAX_CHARS
+    characters of `text`.
     token_counts has keys: input_tokens, output_tokens.
     """
     client = _get_client()
@@ -41,7 +46,7 @@ async def is_on_topic(text: str, topic_scope: str) -> tuple[bool, str, dict]:
         messages=[
             {
                 "role": "user",
-                "content": f"Topic scope: {topic_scope}\n\nContent:\n{text[:1500]}",
+                "content": f"Topic scope: {topic_scope}\n\nContent:\n{text[:MAX_CHARS]}",
             }
         ],
     )

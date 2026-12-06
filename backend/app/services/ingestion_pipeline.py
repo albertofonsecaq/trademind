@@ -195,10 +195,23 @@ async def _process_text(db: AsyncSession, msg: RawMessage, topic_scope: str) -> 
     db.add(item)
     await db.flush()
 
-    on_topic, reason, rel_usage = await relevance_service.is_on_topic(msg.text, topic_scope)
+    if msg.content_type == "document":
+        on_topic, reason = await _section_on_topic(msg, topic_scope)
+    else:
+        on_topic, reason = await _relevance(msg, msg.text, topic_scope)
     item.is_on_topic = on_topic
     item.relevance_reason = reason
 
+    if not on_topic:
+        return item
+
+    await _distill_and_embed(db, item, msg, msg.text, lang)
+    return item
+
+
+async def _relevance(msg: RawMessage, text: str, topic_scope: str) -> tuple[bool, str]:
+    """One relevance check, its cost logged as it returns."""
+    on_topic, reason, rel_usage = await relevance_service.is_on_topic(text, topic_scope)
     await log_usage_event(
         workspace_id=msg.workspace_id,
         task_type="relevance_filter",
@@ -207,12 +220,25 @@ async def _process_text(db: AsyncSession, msg: RawMessage, topic_scope: str) -> 
         output_units=rel_usage["output_tokens"],
         cost_usd=_compute_cost(settings.RELEVANCE_MODEL, rel_usage["input_tokens"], rel_usage["output_tokens"]),
     )
+    return on_topic, reason
 
-    if not on_topic:
-        return item
 
-    await _distill_and_embed(db, item, msg, msg.text, lang)
-    return item
+async def _section_on_topic(msg: RawMessage, topic_scope: str) -> tuple[bool, str]:
+    """
+    A document section's verdict, on all of it. The check reads only its first
+    relevance_service.MAX_CHARS characters, and a section can hold twenty times
+    that: it is shown the section a window of that size at a time, and the
+    section is on topic if any window is — the first one that is ends it.
+    Off topic, it gives the last window's reason.
+    """
+    size = relevance_service.MAX_CHARS
+    text = msg.text
+    on_topic, reason = False, ""
+    for start in range(0, len(text), size):
+        on_topic, reason = await _relevance(msg, text[start:start + size], topic_scope)
+        if on_topic:
+            break
+    return on_topic, reason
 
 
 async def _process_image(db: AsyncSession, msg: RawMessage, topic_scope: str) -> EvidenceItem | None:
