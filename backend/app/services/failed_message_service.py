@@ -169,6 +169,12 @@ async def forget(db: AsyncSession, source_config_id: uuid.UUID, stable_id: str) 
     )
 
 
+async def is_being_retried(db: AsyncSession, source_config_id: uuid.UUID, stable_id: str) -> bool:
+    """Whether this message is recorded as failed and not given up: retrying it is still owed."""
+    row = await _find(db, source_config_id, stable_id)
+    return row is not None and row.given_up_at is None
+
+
 async def to_retry(db: AsyncSession, source_config_id: uuid.UUID) -> list[FailedMessage]:
     """
     A source's failures still being retried and not waiting out a refusal,

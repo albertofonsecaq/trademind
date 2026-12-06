@@ -606,6 +606,42 @@ class TestAPlatformRefusingIsWaitedOut:
         assert (row.attempts, row.retry_after) == (1, None)
 
 
+class TestARefusalMetInOnePartOfAMessage:
+    """
+    #166: a part that failed — a chunk of a linked video, a section of a
+    document — is carried inside the PartsFailed that fails the message. A
+    refusal among them is still a refusal: the others waiting out one are
+    left waiting, unasked, as they are for a refusal met on a whole message.
+    """
+
+    @pytest.mark.parametrize("parts", [ingestion_pipeline.ChunksFailed, ingestion_pipeline.SectionsFailed])
+    async def test_leaves_the_other_refused_waiting_unasked(self, parts, monkeypatch, clock):
+        source_id = uuid.uuid4()
+        later = _UNTIL + timedelta(hours=1)
+        rows = [
+            FailedMessage(
+                source_config_id=source_id, stable_id=f"telegram:chan:{n}", attempts=0,
+                last_failed_at=_AT + timedelta(minutes=n), retry_after=_UNTIL, error="refused",
+            )
+            for n in (1, 2)
+        ]
+        db = FakeSession(rows={FailedMessage: rows})
+        channel = FakeChannel(SimpleNamespace(id=source_id, workspace_id=uuid.uuid4()))
+
+        async def _process(db, msg, topic_scope, **_):
+            raise parts("the whole", 2, [
+                (f"{msg.stable_id}:part_0", RuntimeError("relevance check timed out")),
+                (f"{msg.stable_id}:part_1", _refused_until(later)),
+            ])
+
+        monkeypatch.setattr(ingestion_pipeline, "process_message", _process)
+
+        await ingestion_pipeline._retry_failed_messages(db, channel, source_id, "forex")
+
+        assert channel.fetched_again == ["telegram:chan:1"]
+        assert rows[1].retry_after == later
+
+
 @pytest.mark.db
 class TestAMessageThatComesBackInParts:
     """#125: a refused video fetched again is its transcript's chunks, each its own message."""
