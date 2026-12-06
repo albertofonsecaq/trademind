@@ -174,7 +174,9 @@ class TelegramConnector(BaseConnector):
         # Download to a named temp file (cleaned up by the pipeline after processing)
         try:
             path = await _download_to_temp(client, media, ".mp4")
-        except Exception:
+        except Exception as e:
+            if credentials_rejected(e):
+                raise
             return None
 
         return RawMessage(

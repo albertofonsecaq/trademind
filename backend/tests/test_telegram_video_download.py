@@ -7,8 +7,10 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from telethon.errors import AuthKeyUnregisteredError
 from telethon.tl.types import DocumentAttributeVideo
 
+from tests.conftest import rpc_error
 from tests.test_telegram_documents import DOCUMENTS, _connector, _fetched, _telegram_document
 
 MP4 = "video/mp4"
@@ -55,6 +57,23 @@ class TestTheConnectorHandsOverAVideo:
         c.fake_client.download_media = _cancelled
 
         with pytest.raises(asyncio.CancelledError):
+            await _fetched(c)
+
+        (download,) = started
+        assert not Path(download).exists()
+
+    async def test_a_rejected_session_goes_on_to_the_caller(self):
+        # The run stops on it (ADR 0005); swallowed, every later message would fail the same way.
+        c = _connector({"video": True}, [_telegram_video(42)], {})
+        started: list[str] = []
+
+        async def _rejected(media, path):
+            started.append(path)
+            raise rpc_error(AuthKeyUnregisteredError)
+
+        c.fake_client.download_media = _rejected
+
+        with pytest.raises(AuthKeyUnregisteredError):
             await _fetched(c)
 
         (download,) = started
