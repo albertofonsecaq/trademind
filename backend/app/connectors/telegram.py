@@ -318,16 +318,24 @@ class TelegramConnector(BaseConnector):
         # The message is fetched whole, and the one part asked for is handed back.
         msg_id = _message_id(stable_id)
         entity = self._resolve_identifier()
+        # A download not handed back is deleted, the part asked for included when
+        # the call does not return normally: a later part's download cancelled,
+        # or the client's disconnect.
         found: RawMessage | None = None
-        async with self._client() as client:
-            msg = await client.get_messages(entity, ids=msg_id)
-            if msg is None:
-                return None
-            async for raw in self._yield_all_types(client, msg):
-                if raw.stable_id == stable_id:
-                    found = raw
-                else:
-                    _delete_download(raw)
+        try:
+            async with self._client() as client:
+                msg = await client.get_messages(entity, ids=msg_id)
+                if msg is None:
+                    return None
+                async for raw in self._yield_all_types(client, msg):
+                    if raw.stable_id == stable_id:
+                        found = raw
+                    else:
+                        _delete_download(raw)
+        except BaseException:
+            if found is not None:
+                _delete_download(found)
+            raise
         return found
 
     async def latest_stable_id(self) -> str | None:

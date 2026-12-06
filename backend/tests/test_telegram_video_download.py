@@ -13,7 +13,9 @@ from telethon.tl.types import DocumentAttributeVideo
 from app.core.content_unavailable import ContentUnavailable
 from app.services import ingestion_pipeline
 from tests.conftest import FakeSession, rpc_error
-from tests.test_telegram_documents import DOCUMENTS, _connector, _fetched, _telegram_document
+from tests.test_telegram_documents import (
+    DOCUMENTS, _connector, _FakeTelegramClient, _fetched, _telegram_document,
+)
 
 MP4 = "video/mp4"
 
@@ -121,3 +123,23 @@ class TestTheConnectorHandsOverAVideo:
 
         with pytest.raises(asyncio.CancelledError):
             await _fetched(c)
+
+
+class _CancelledOnDisconnect(_FakeTelegramClient):
+    """The poller shutting down while the client disconnects, after the download completed."""
+
+    async def __aexit__(self, *exc):
+        raise asyncio.CancelledError
+
+
+class TestTheConnectorFetchesAVideoAgain:
+    async def test_a_video_fetched_again_but_never_handed_back_is_deleted(self):
+        c = _connector({"video": True}, [_telegram_video(42)], {42: DOCUMENTS / "report.pdf"})
+        client = _CancelledOnDisconnect({42: _telegram_video(42)}, {42: DOCUMENTS / "report.pdf"})
+        c._client = lambda: client
+
+        with pytest.raises(asyncio.CancelledError):
+            await c.fetch_one("telegram:@chan:42:video")
+
+        (download,) = client.downloads
+        assert not Path(download).exists()
