@@ -201,7 +201,10 @@ def _pptx_slides(path: str | Path, name: str) -> list:
 def _slide_text(slide) -> str:
     texts = [t for shape in slide.shapes for t in _shape_texts(shape)]
     if slide.has_notes_slide:
-        texts.append(slide.notes_slide.notes_text_frame.text)
+        # None, not empty, on a notes page whose text box was deleted.
+        notes = slide.notes_slide.notes_text_frame
+        if notes is not None:
+            texts.append(notes.text)
     return "\n".join(t.strip() for t in texts if t.strip())
 
 

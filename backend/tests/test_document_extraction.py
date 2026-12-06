@@ -62,6 +62,27 @@ def test_a_powerpoint_is_split_into_sections_of_slides_with_its_tables_and_notes
     assert "Risk one percent per trade" in second.text
 
 
+def test_a_notes_page_without_a_notes_box_is_read_for_the_slide_alone(tmp_path):
+    # A deck saved by some tools has a notes page whose body placeholder was
+    # deleted: python-pptx then gives no notes text frame at all, not an empty one.
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1)).text_frame.text = "NVDA holds 900"
+    notes = slide.notes_slide
+    body = notes.notes_placeholder
+    body._element.getparent().remove(body._element)
+    assert notes.notes_text_frame is None
+    path = tmp_path / "no notes box.pptx"
+    deck.save(path)
+
+    document = extract_document(path, mime_type=PPTX)
+
+    assert "NVDA holds 900" in document.sections[0].text
+
+
 def test_a_short_document_is_one_section_numbered_zero():
     document = extract_document(DOCUMENTS / "deck.pptx", mime_type=PPTX)
 
