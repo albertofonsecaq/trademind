@@ -172,12 +172,9 @@ class TelegramConnector(BaseConnector):
             return None
 
         # Download to a named temp file (cleaned up by the pipeline after processing)
-        tmp = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
-        tmp.close()
         try:
-            await client.download_media(media, tmp.name)
+            path = await _download_to_temp(client, media, ".mp4")
         except Exception:
-            os.unlink(tmp.name)
             return None
 
         return RawMessage(
@@ -190,7 +187,7 @@ class TelegramConnector(BaseConnector):
             timestamp=self._ts(msg),
             source_type="telegram",
             content_type="video",
-            metadata={**self._base_meta(msg), "video_path": tmp.name},
+            metadata={**self._base_meta(msg), "video_path": path},
         )
 
     # ── document ──────────────────────────────────────────────────────────────
@@ -215,24 +212,14 @@ class TelegramConnector(BaseConnector):
         elif size > settings.DOCUMENT_MAX_BYTES:
             failure = document_service.too_big(file_name, size)
         else:
-            tmp = tempfile.NamedTemporaryFile(suffix=f".{kind}", delete=False)
-            tmp.close()
             try:
-                await client.download_media(document, tmp.name)
+                meta["document_path"] = await _download_to_temp(client, document, f".{kind}")
             except Exception as e:
-                os.unlink(tmp.name)
                 if credentials_rejected(e):
                     raise
                 failure = ContentUnavailable(
                     f"Document {file_name} could not be downloaded: {type(e).__name__}: {e}"
                 )
-            except BaseException:
-                # Cancelled mid-download, the poller shutting down: the part
-                # written is not left behind, and the cancellation goes on.
-                os.unlink(tmp.name)
-                raise
-            else:
-                meta["document_path"] = tmp.name
 
         return RawMessage(
             stable_id=f"telegram:{self.channel_identifier}:{msg.id}:document",
@@ -383,6 +370,24 @@ _MEDIA_MIME_PREFIXES = ("image/", "video/", "audio/")
 def _message_id(stable_id: str) -> int:
     """The message id in "telegram:{channel}:{msg_id}[:image|:url:N|:video|:document]"."""
     return int(stable_id.split(":")[2])
+
+
+async def _download_to_temp(client: TelegramClient, media, suffix: str) -> str:
+    """
+    A video's or document's media downloaded to a temp file of its own, whose
+    path is returned; whoever is handed it deletes it. A download that does not
+    complete leaves no file behind, whether it failed or was cancelled halfway
+    (the poller shutting down; CancelledError is not an Exception), and what
+    stopped it goes on to the caller.
+    """
+    tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    tmp.close()
+    try:
+        await client.download_media(media, tmp.name)
+    except BaseException:
+        os.unlink(tmp.name)
+        raise
+    return tmp.name
 
 
 def _delete_download(raw: RawMessage) -> None:
