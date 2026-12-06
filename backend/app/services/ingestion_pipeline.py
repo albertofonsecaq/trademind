@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import math
 import os
 import uuid
 from dataclasses import dataclass
@@ -115,6 +116,33 @@ async def _fills_its_own_gap(db: AsyncSession, msg: RawMessage, held: list[dict 
     if not any(isinstance(m, dict) and m.get("linked_from") == msg.stable_id for m in held):
         return False
     return await failed_message_service.is_being_retried(db, msg.source_config_id, msg.stable_id)
+
+
+def _cut_differently(held: list[dict], chunks: list[RawMessage]) -> str | None:
+    """
+    How a transcript asked for again is cut otherwise than the chunks held of
+    it, or None if it is cut the same: as many chunks, and each held one
+    starting and ending where the new one of its number does (#166).
+    """
+    count = held[0]["chunk_count"]
+    if len(chunks) != count:
+        return f"{len(chunks)} chunks, where the ones held were cut from {count}"
+    again = {c.metadata["chunk_index"]: c.metadata for c in chunks}
+    for was in sorted(held, key=lambda m: m["chunk_index"]):
+        i = was["chunk_index"]
+        now = again.get(i)
+        if now is None:
+            return f"chunk_{i} is no longer there"
+        if not all(
+            math.isclose(float(was[k]), float(now[k]), abs_tol=1e-3)
+            for k in ("chunk_start_seconds", "chunk_end_seconds")
+        ):
+            return f"chunk_{i} was {_span(was)}, is now {_span(now)}"
+    return None
+
+
+def _span(chunk: dict) -> str:
+    return f"{float(chunk['chunk_start_seconds']):g}-{float(chunk['chunk_end_seconds']):g}s"
 
 
 async def _run_in_executor(fn, *args):
@@ -476,7 +504,9 @@ async def _process_youtube_link(
     video Whisper transcribed is transcribed, and paid for, again: its
     transcript is kept nowhere but in the chunks it became, and the missing
     chunk is in none of them. Each such payment is one of the failed message's
-    attempts, so ADR 0005's three bound it.
+    attempts, so ADR 0005's three bound it. A transcript that comes back cut
+    otherwise than the chunks held is not pieced into them: nothing is stored
+    and the link is given up (TranscriptCutDifferently).
     """
     held = await _held_chunks(db, msg.workspace_id, video_id)
     if held and not await _fills_its_own_gap(db, msg, held):
@@ -494,6 +524,14 @@ async def _process_youtube_link(
         # Which link stored a chunk: the one whose retry may fill the gaps (#166).
         metadata={**(msg.metadata or {}), "linked_from": msg.stable_id},
     )
+    if held:
+        mismatch = _cut_differently(held, chunks)
+        if mismatch:
+            # Whisper was paid for it all the same, and no chunk will log it.
+            for chunk in chunks:
+                await _log_pre_pipeline_cost(chunk)
+            raise youtube_transcript.TranscriptCutDifferently(video_id, mismatch)
+
     first = None
     failures: list[tuple[str, Exception]] = []
     for chunk in chunks:
@@ -824,13 +862,8 @@ def discard_download(msg: RawMessage) -> None:
                 pass
 
 
-async def _route(
-    db: AsyncSession, msg: RawMessage, topic_scope: str, read_documents: bool = False
-) -> EvidenceItem | None:
-    # Pre-pipeline cost (Whisper, in the YouTube connector) is logged before
-    # anything can return: the call already happened upstream to produce this
-    # message, so it is owed even if the message turns out to be a duplicate we
-    # then skip (#27).
+async def _log_pre_pipeline_cost(msg: RawMessage) -> None:
+    """What was paid upstream to produce this message (Whisper, so far), if anything."""
     pre_cost = Decimal(msg.pre_pipeline_cost_usd)
     if pre_cost > 0 and msg.pre_pipeline_task_type and msg.pre_pipeline_model:
         await log_usage_event(
@@ -841,6 +874,16 @@ async def _route(
             output_units=0,
             cost_usd=pre_cost,
         )
+
+
+async def _route(
+    db: AsyncSession, msg: RawMessage, topic_scope: str, read_documents: bool = False
+) -> EvidenceItem | None:
+    # Pre-pipeline cost (Whisper, in the YouTube connector) is logged before
+    # anything can return: the call already happened upstream to produce this
+    # message, so it is owed even if the message turns out to be a duplicate we
+    # then skip (#27).
+    await _log_pre_pipeline_cost(msg)
 
     if await _is_duplicate(db, msg.workspace_id, msg.stable_id):
         log.debug("Skipping duplicate: %s", msg.stable_id)

@@ -672,6 +672,78 @@ class TestALinkedVideoSomeOfWhoseChunksFailed:
         assert videos["asked"] == []
 
 
+class TestARetriedTranscriptCutDifferently:
+    """
+    A missing chunk is filled by its number, which is right only if the
+    transcript asked for again is cut where the stored chunks were. Cut
+    otherwise — captions where Whisper was, a changed YOUTUBE_CHUNK_SECONDS,
+    Whisper's own timings — nothing is stored and the link is given up rather
+    than paid for again (ADR 0012).
+    """
+
+    async def _held_in_part(self, videos, failing) -> tuple[_Workspace, RawMessage]:
+        videos["captions"][_VIDEO] = _captions(12)
+        db = _Workspace()
+        link = _link(_WATCH)
+        await _first_attempt(db, failing, link)
+        return db, link
+
+    async def test_cut_at_other_times_nothing_is_stored_and_it_can_never_succeed(
+        self, videos, failing, monkeypatch
+    ):
+        db, link = await self._held_in_part(videos, failing)
+        # Three chunks again, but of four minutes each.
+        monkeypatch.setattr(youtube_transcript.settings, "YOUTUBE_CHUNK_SECONDS", 240)
+
+        with pytest.raises(youtube_transcript.TranscriptCutDifferently) as failure:
+            await ingestion_pipeline.process_in_savepoint(db, link, "forex")
+
+        assert failure.value.can_never_succeed()
+        assert str(failure.value) == (
+            f"Video {_VIDEO} was cut into chunks differently when asked for again "
+            "(chunk_0 was 0-300s, is now 0-240s), so its missing chunks cannot be "
+            "filled in beside the ones held"
+        )
+        assert db.held == [_CHUNKS[0], _CHUNKS[2]]
+
+    async def test_cut_into_another_number_of_chunks_nothing_is_stored(
+        self, videos, failing, monkeypatch
+    ):
+        db, link = await self._held_in_part(videos, failing)
+        monkeypatch.setattr(youtube_transcript.settings, "YOUTUBE_CHUNK_SECONDS", 120)
+
+        with pytest.raises(youtube_transcript.TranscriptCutDifferently) as failure:
+            await ingestion_pipeline.process_in_savepoint(db, link, "forex")
+
+        assert "(6 chunks, where the ones held were cut from 3)" in str(failure.value)
+        assert db.held == [_CHUNKS[0], _CHUNKS[2]]
+
+    async def test_its_retry_gives_the_link_up(self, videos, failing, monkeypatch):
+        db, link = await self._held_in_part(videos, failing)
+        monkeypatch.setattr(youtube_transcript.settings, "YOUTUBE_CHUNK_SECONDS", 240)
+
+        class _Connector:
+            async def fetch_again(self, stable_id):
+                return [link]
+
+        await ingestion_pipeline._retry_failed_messages(db, _Connector(), link.source_config_id, "forex")
+
+        (row,) = db.failed
+        assert row.given_up_at is not None
+        assert "cut into chunks differently" in row.error
+
+    async def test_the_whisper_it_was_paid_is_still_logged(self, videos, failing, usage_log):
+        db, link = await self._held_in_part(videos, failing)
+        del videos["captions"][_VIDEO]
+        videos["whisper"][_WATCH] = (_captions(11), Decimal("0.066"))
+
+        with pytest.raises(youtube_transcript.TranscriptCutDifferently):
+            await ingestion_pipeline.process_in_savepoint(db, link, "forex")
+
+        transcription = [e.cost_usd for e in usage_log.added if e.task_type == "transcription"]
+        assert transcription == [Decimal("0.066")]
+
+
 @pytest.mark.db
 class TestTheHeldCheckAgainstARealDatabase:
     """
