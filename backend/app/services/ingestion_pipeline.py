@@ -74,16 +74,30 @@ async def _is_duplicate(db: AsyncSession, workspace_id: uuid.UUID, stable_id: st
 
 
 async def _holds_video(db: AsyncSession, workspace_id: uuid.UUID, video_id: str) -> bool:
-    """Whether any chunk of this video's transcript is already evidence here."""
+    """
+    Whether this video's transcript is already evidence here, whole.
+
+    Every chunk records how many chunks its transcript had (#165), so a video
+    some of whose chunks failed is not taken for held: a retry of the link
+    that failed must fetch the transcript again for the missing ones. A chunk
+    stored before chunks recorded that is taken for the whole video, as every
+    chunk was before.
+    """
     result = await db.execute(
-        select(EvidenceItem.id).where(
+        select(EvidenceItem.source_metadata).where(
             EvidenceItem.workspace_id == workspace_id,
             EvidenceItem.stable_id.startswith(
                 youtube_transcript.stable_id_prefix(video_id), autoescape=True
             ),
-        ).limit(1)
+        )
     )
-    return result.scalar_one_or_none() is not None
+    held = list(result.scalars())
+    if not held:
+        return False
+    counts = [m.get("chunk_count") if isinstance(m, dict) else None for m in held]
+    if any(not isinstance(c, int) for c in counts):
+        return True
+    return len(held) >= max(counts)
 
 
 async def _run_in_executor(fn, *args):
@@ -436,6 +450,14 @@ async def _process_youtube_link(
     earlier link — is skipped here, before captions or Whisper are asked for:
     Whisper is paid upstream of process_message's own duplicate check, which
     would only notice once the money was spent.
+
+    A chunk that fails does not undo the others; once the rest are processed
+    the link fails with ChunksFailed, to be recorded and retried (#165). The
+    video is then held in part, not whole, so the retry asks for the transcript
+    again and stores only the chunks missing. That is free from captions; a
+    video Whisper transcribed is transcribed, and paid for, again: its
+    transcript is kept nowhere but in the chunks it became, and the missing
+    chunk is in none of them. ADR 0005's three attempts bound that.
     """
     if await _holds_video(db, msg.workspace_id, video_id):
         log.debug("Skipping %s: video %s already held", msg.stable_id, video_id)
@@ -452,20 +474,28 @@ async def _process_youtube_link(
         metadata=msg.metadata,
     )
     first = None
+    failures: list[tuple[str, Exception]] = []
     for chunk in chunks:
         # Each chunk is an ordinary video_transcript message from here: its
         # Whisper cost is logged, and its relevance checked, like any other.
         # And its own savepoint, as for a YouTube source: one failed chunk must
-        # not undo the others, or the next attempt pays Whisper for them again.
+        # not undo the others. The rest go on; then, if any failed, the link
+        # fails as a whole, keeping what was stored, as a document does (#165).
         try:
             async with db.begin_nested():
                 item = await process_message(db, chunk, topic_scope)
+        except IntegrityError:
+            # Stored by something else between the duplicate check and the insert.
+            continue
         except Exception as e:
             if is_fatal_for_run(e):
                 raise
             log.error("Pipeline error for %s: %s", chunk.stable_id, e, exc_info=True)
+            failures.append((chunk.stable_id, e))
             continue
         first = first or item
+    if failures:
+        raise ChunksFailed(f"video {video_id}", len(chunks), failures)
     return first
 
 
@@ -621,22 +651,37 @@ async def process_document(
     return first
 
 
-class SectionsFailed(Exception):
+class PartsFailed(Exception):
     """
-    Some sections of a document failed, after every other was processed. The
-    sections stored are kept (see process_in_savepoint) and the document is
-    recorded as a failed message: retried as a whole, it pays only for the
-    sections that failed. Its message names them, and the first one's error.
+    Some parts of one message failed, after every other was processed: sections
+    of a document, chunks of a linked video's transcript. The parts stored are
+    kept (see process_in_savepoint) and the message is recorded as a failed
+    message: retried as a whole, it stores only the parts that failed. Its
+    message names them, and the first one's error.
     """
 
-    def __init__(self, file_name: str, total: int, failures: list[tuple[str, Exception]]):
+    parts = "parts"
+
+    def __init__(self, whole: str, total: int, failures: list[tuple[str, Exception]]):
         first_id, first = failures[0]
         ids = ", ".join(stable_id.rsplit(":", 1)[-1] for stable_id, _ in failures)
         super().__init__(
-            f"{len(failures)} of {total} sections of {file_name} failed ({ids}); "
+            f"{len(failures)} of {total} {self.parts} of {whole} failed ({ids}); "
             f"{first_id.rsplit(':', 1)[-1]}: {type(first).__name__}: {first}"
         )
         self.failures = failures
+
+
+class SectionsFailed(PartsFailed):
+    """Some sections of a document failed (#161)."""
+
+    parts = "sections"
+
+
+class ChunksFailed(PartsFailed):
+    """Some chunks of a linked video's transcript failed (#165)."""
+
+    parts = "chunks"
 
 
 def _section_message(
@@ -726,15 +771,16 @@ async def process_in_savepoint(
     itself and leaves the shared session usable (#2). Every loop over fetched
     messages comes through here.
 
-    A document some of whose sections failed is the one exception: the
-    savepoint is kept, so the sections it stored stay stored, and then its
-    SectionsFailed is raised for the caller to record the document as failed.
+    A message some of whose parts failed — sections of a document, chunks of a
+    linked video — is the one exception: the savepoint is kept, so the parts
+    it stored stay stored, and then its PartsFailed is raised for the caller
+    to record the message as failed.
     """
-    partly: SectionsFailed | None = None
+    partly: PartsFailed | None = None
     async with db.begin_nested():
         try:
             item = await process_message(db, msg, topic_scope, read_documents=read_documents)
-        except SectionsFailed as e:
+        except PartsFailed as e:
             partly = e
     if partly is not None:
         raise partly

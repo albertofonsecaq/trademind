@@ -382,6 +382,11 @@ async def video_transcript_messages(
             pre_pipeline_model=settings.WHISPER_MODEL if float(chunk_whisper_cost) > 0 else None,
         ))
 
+    # How many chunks the transcript became, on each: what tells a video held
+    # whole from one some of whose chunks failed and are to be retried (#165).
+    for message in messages:
+        message.metadata["chunk_count"] = len(messages)
+
     if Decimal(owed) > 0:
         await log_usage_event(
             workspace_id=workspace_id,
