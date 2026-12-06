@@ -115,6 +115,28 @@ class NeverTranscribable(ContentUnavailable):
         return True
 
 
+class TranscriptCutDifferently(ContentUnavailable):
+    """
+    A video held in part, asked for again to fill in its missing chunks, came
+    back cut into chunks other than the ones held (#166): from captions where
+    Whisper was, under a changed YOUTUBE_CHUNK_SECONDS, or with Whisper's own
+    timings moved. A missing chunk taken by its number would then overlap or
+    leave out what the held ones say, so nothing is stored.
+
+    Given up at once (ADR 0012): every attempt would pay to be cut the same
+    new way again, and the link keeps the chunks it has.
+    """
+
+    def __init__(self, video_id: str, why: str):
+        super().__init__(
+            f"Video {video_id} was cut into chunks differently when asked for again "
+            f"({why}), so its missing chunks cannot be filled in beside the ones held"
+        )
+
+    def can_never_succeed(self) -> bool:
+        return True
+
+
 class _OurOwnFailure(ContentUnavailable):
     """
     A failure of our own setup rather than of the video or the platform: it
@@ -381,6 +403,11 @@ async def video_transcript_messages(
             pre_pipeline_task_type="transcription" if float(chunk_whisper_cost) > 0 else None,
             pre_pipeline_model=settings.WHISPER_MODEL if float(chunk_whisper_cost) > 0 else None,
         ))
+
+    # How many chunks the transcript became, on each: what tells a video held
+    # whole from one some of whose chunks failed and are to be retried (#165).
+    for message in messages:
+        message.metadata["chunk_count"] = len(messages)
 
     if Decimal(owed) > 0:
         await log_usage_event(

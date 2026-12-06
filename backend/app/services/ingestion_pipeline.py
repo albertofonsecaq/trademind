@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import math
 import os
 import uuid
 from dataclasses import dataclass
@@ -73,17 +74,75 @@ async def _is_duplicate(db: AsyncSession, workspace_id: uuid.UUID, stable_id: st
     return result.scalar_one_or_none() is not None
 
 
-async def _holds_video(db: AsyncSession, workspace_id: uuid.UUID, video_id: str) -> bool:
-    """Whether any chunk of this video's transcript is already evidence here."""
+async def _held_chunks(db: AsyncSession, workspace_id: uuid.UUID, video_id: str) -> list[dict | None]:
+    """The metadata of every chunk of this video's transcript already evidence here."""
     result = await db.execute(
-        select(EvidenceItem.id).where(
+        select(EvidenceItem.source_metadata).where(
             EvidenceItem.workspace_id == workspace_id,
             EvidenceItem.stable_id.startswith(
                 youtube_transcript.stable_id_prefix(video_id), autoescape=True
             ),
-        ).limit(1)
+        )
     )
-    return result.scalar_one_or_none() is not None
+    return list(result.scalars())
+
+
+def _held_whole(held: list[dict | None]) -> bool:
+    """
+    Whether the chunks held are the whole transcript. Every chunk records how
+    many chunks its transcript had (#165); one stored before chunks recorded
+    that is taken for the whole video, as every chunk was before.
+    """
+    counts = [m.get("chunk_count") if isinstance(m, dict) else None for m in held]
+    if any(not isinstance(c, int) for c in counts):
+        return True
+    return len(held) >= max(counts)
+
+
+async def _fills_its_own_gap(db: AsyncSession, msg: RawMessage, held: list[dict | None]) -> bool:
+    """
+    Whether this link is to ask again for a video held in part, to store the
+    chunks missing from it (#165, #166).
+
+    Only the link that stored those chunks does, and only while its failure is
+    being retried: the retry of the failed message the gap was recorded in, so
+    each time Whisper is paid for the gap is one of that message's attempts
+    (ADR 0005). For every other link a video held in part is held, as it was
+    before #165: or each of them would ask for it again, and pay again, with
+    nothing counting.
+    """
+    if _held_whole(held):
+        return False
+    if not any(isinstance(m, dict) and m.get("linked_from") == msg.stable_id for m in held):
+        return False
+    return await failed_message_service.is_being_retried(db, msg.source_config_id, msg.stable_id)
+
+
+def _cut_differently(held: list[dict], chunks: list[RawMessage]) -> str | None:
+    """
+    How a transcript asked for again is cut otherwise than the chunks held of
+    it, or None if it is cut the same: as many chunks, and each held one
+    starting and ending where the new one of its number does (#166).
+    """
+    count = held[0]["chunk_count"]
+    if len(chunks) != count:
+        return f"{len(chunks)} chunks, where the ones held were cut from {count}"
+    again = {c.metadata["chunk_index"]: c.metadata for c in chunks}
+    for was in sorted(held, key=lambda m: m["chunk_index"]):
+        i = was["chunk_index"]
+        now = again.get(i)
+        if now is None:
+            return f"chunk_{i} is no longer there"
+        if not all(
+            math.isclose(float(was[k]), float(now[k]), abs_tol=1e-3)
+            for k in ("chunk_start_seconds", "chunk_end_seconds")
+        ):
+            return f"chunk_{i} was {_span(was)}, is now {_span(now)}"
+    return None
+
+
+def _span(chunk: dict) -> str:
+    return f"{float(chunk['chunk_start_seconds']):g}-{float(chunk['chunk_end_seconds']):g}s"
 
 
 async def _run_in_executor(fn, *args):
@@ -436,8 +495,21 @@ async def _process_youtube_link(
     earlier link — is skipped here, before captions or Whisper are asked for:
     Whisper is paid upstream of process_message's own duplicate check, which
     would only notice once the money was spent.
+
+    A chunk that fails does not undo the others; once the rest are processed
+    the link fails with ChunksFailed, to be recorded and retried (#165). The
+    video is then held in part, and each chunk says which link stored it, so
+    the retry of that link — and no other link — asks for the transcript again
+    and stores only the chunks missing (#166). That is free from captions; a
+    video Whisper transcribed is transcribed, and paid for, again: its
+    transcript is kept nowhere but in the chunks it became, and the missing
+    chunk is in none of them. Each such payment is one of the failed message's
+    attempts, so ADR 0005's three bound it. A transcript that comes back cut
+    otherwise than the chunks held is not pieced into them: nothing is stored
+    and the link is given up (TranscriptCutDifferently).
     """
-    if await _holds_video(db, msg.workspace_id, video_id):
+    held = await _held_chunks(db, msg.workspace_id, video_id)
+    if held and not await _fills_its_own_gap(db, msg, held):
         log.debug("Skipping %s: video %s already held", msg.stable_id, video_id)
         return None
 
@@ -449,23 +521,45 @@ async def _process_youtube_link(
         channel=msg.channel,
         timestamp=msg.timestamp,
         source_type=msg.source_type,
-        metadata=msg.metadata,
+        # Which link stored a chunk: the one whose retry may fill the gaps (#166).
+        metadata={**(msg.metadata or {}), "linked_from": msg.stable_id},
     )
+    if held:
+        mismatch = _cut_differently(held, chunks)
+        if mismatch:
+            # Whisper was paid for it all the same, and no chunk will log it.
+            for chunk in chunks:
+                await _log_pre_pipeline_cost(chunk)
+            raise youtube_transcript.TranscriptCutDifferently(video_id, mismatch)
+
     first = None
+    failures: list[tuple[str, Exception]] = []
     for chunk in chunks:
         # Each chunk is an ordinary video_transcript message from here: its
         # Whisper cost is logged, and its relevance checked, like any other.
         # And its own savepoint, as for a YouTube source: one failed chunk must
-        # not undo the others, or the next attempt pays Whisper for them again.
+        # not undo the others. The rest go on; then, if any failed, the link
+        # fails as a whole, keeping what was stored, as a document does (#165).
         try:
             async with db.begin_nested():
                 item = await process_message(db, chunk, topic_scope)
+        except IntegrityError as e:
+            if await _is_duplicate(db, msg.workspace_id, chunk.stable_id):
+                # Stored by something else between the duplicate check and the insert.
+                continue
+            # Any other violated constraint is this chunk's failure (#166).
+            log.error("Pipeline error for %s: %s", chunk.stable_id, e, exc_info=True)
+            failures.append((chunk.stable_id, e))
+            continue
         except Exception as e:
             if is_fatal_for_run(e):
                 raise
             log.error("Pipeline error for %s: %s", chunk.stable_id, e, exc_info=True)
+            failures.append((chunk.stable_id, e))
             continue
         first = first or item
+    if failures:
+        raise ChunksFailed(f"video {video_id}", len(chunks), failures)
     return first
 
 
@@ -621,22 +715,37 @@ async def process_document(
     return first
 
 
-class SectionsFailed(Exception):
+class PartsFailed(Exception):
     """
-    Some sections of a document failed, after every other was processed. The
-    sections stored are kept (see process_in_savepoint) and the document is
-    recorded as a failed message: retried as a whole, it pays only for the
-    sections that failed. Its message names them, and the first one's error.
+    Some parts of one message failed, after every other was processed: sections
+    of a document, chunks of a linked video's transcript. The parts stored are
+    kept (see process_in_savepoint) and the message is recorded as a failed
+    message: retried as a whole, it stores only the parts that failed. Its
+    message names them, and the first one's error.
     """
 
-    def __init__(self, file_name: str, total: int, failures: list[tuple[str, Exception]]):
+    parts = "parts"
+
+    def __init__(self, whole: str, total: int, failures: list[tuple[str, Exception]]):
         first_id, first = failures[0]
         ids = ", ".join(stable_id.rsplit(":", 1)[-1] for stable_id, _ in failures)
         super().__init__(
-            f"{len(failures)} of {total} sections of {file_name} failed ({ids}); "
+            f"{len(failures)} of {total} {self.parts} of {whole} failed ({ids}); "
             f"{first_id.rsplit(':', 1)[-1]}: {type(first).__name__}: {first}"
         )
         self.failures = failures
+
+
+class SectionsFailed(PartsFailed):
+    """Some sections of a document failed (#161)."""
+
+    parts = "sections"
+
+
+class ChunksFailed(PartsFailed):
+    """Some chunks of a linked video's transcript failed (#165)."""
+
+    parts = "chunks"
 
 
 def _section_message(
@@ -726,15 +835,16 @@ async def process_in_savepoint(
     itself and leaves the shared session usable (#2). Every loop over fetched
     messages comes through here.
 
-    A document some of whose sections failed is the one exception: the
-    savepoint is kept, so the sections it stored stay stored, and then its
-    SectionsFailed is raised for the caller to record the document as failed.
+    A message some of whose parts failed — sections of a document, chunks of a
+    linked video — is the one exception: the savepoint is kept, so the parts
+    it stored stay stored, and then its PartsFailed is raised for the caller
+    to record the message as failed.
     """
-    partly: SectionsFailed | None = None
+    partly: PartsFailed | None = None
     async with db.begin_nested():
         try:
             item = await process_message(db, msg, topic_scope, read_documents=read_documents)
-        except SectionsFailed as e:
+        except PartsFailed as e:
             partly = e
     if partly is not None:
         raise partly
@@ -757,13 +867,8 @@ def discard_download(msg: RawMessage) -> None:
                 pass
 
 
-async def _route(
-    db: AsyncSession, msg: RawMessage, topic_scope: str, read_documents: bool = False
-) -> EvidenceItem | None:
-    # Pre-pipeline cost (Whisper, in the YouTube connector) is logged before
-    # anything can return: the call already happened upstream to produce this
-    # message, so it is owed even if the message turns out to be a duplicate we
-    # then skip (#27).
+async def _log_pre_pipeline_cost(msg: RawMessage) -> None:
+    """What was paid upstream to produce this message (Whisper, so far), if anything."""
     pre_cost = Decimal(msg.pre_pipeline_cost_usd)
     if pre_cost > 0 and msg.pre_pipeline_task_type and msg.pre_pipeline_model:
         await log_usage_event(
@@ -774,6 +879,16 @@ async def _route(
             output_units=0,
             cost_usd=pre_cost,
         )
+
+
+async def _route(
+    db: AsyncSession, msg: RawMessage, topic_scope: str, read_documents: bool = False
+) -> EvidenceItem | None:
+    # Pre-pipeline cost (Whisper, in the YouTube connector) is logged before
+    # anything can return: the call already happened upstream to produce this
+    # message, so it is owed even if the message turns out to be a duplicate we
+    # then skip (#27).
+    await _log_pre_pipeline_cost(msg)
 
     if await _is_duplicate(db, msg.workspace_id, msg.stable_id):
         log.debug("Skipping duplicate: %s", msg.stable_id)
@@ -1050,7 +1165,18 @@ async def _retry_failed_messages(
 
 
 def _refusal_in(exc: BaseException) -> PlatformRefused | None:
-    return exc if isinstance(exc, PlatformRefused) else None
+    """
+    The platform's refusal this failure is or carries: a part of a message —
+    a chunk, a section — refused is carried inside its PartsFailed (#166).
+    """
+    if isinstance(exc, PlatformRefused):
+        return exc
+    if isinstance(exc, PartsFailed):
+        for _, part in exc.failures:
+            refused = _refusal_in(part)
+            if refused is not None:
+                return refused
+    return None
 
 
 def _log_failure(what: str, stable_id: str, exc: BaseException) -> None:
