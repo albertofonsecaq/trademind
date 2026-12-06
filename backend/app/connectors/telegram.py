@@ -160,6 +160,12 @@ class TelegramConnector(BaseConnector):
     # ── video ─────────────────────────────────────────────────────────────────
 
     async def _video_raw(self, client: TelegramClient, msg: Message) -> RawMessage | None:
+        """
+        A video downloaded to a temp file the pipeline deletes after processing.
+        One over the size cap is passed over without being downloaded. One whose
+        download fails is handed over as a failure, so it is recorded and
+        retried rather than lost once the fetch position moves past it (ADR 0005).
+        """
         media = msg.video or msg.video_note or (
             msg.document if isinstance(msg.media, MessageMediaDocument)
             and msg.document and "video" in (getattr(msg.document, "mime_type", "") or "")
@@ -171,13 +177,16 @@ class TelegramConnector(BaseConnector):
         if size and size > _MAX_VIDEO_BYTES:
             return None
 
-        # Download to a named temp file (cleaned up by the pipeline after processing)
+        meta = self._base_meta(msg)
+        failure: ContentUnavailable | None = None
         try:
-            path = await _download_to_temp(client, media, ".mp4")
+            meta["video_path"] = await _download_to_temp(client, media, ".mp4")
         except Exception as e:
             if credentials_rejected(e):
                 raise
-            return None
+            failure = ContentUnavailable(
+                f"Video could not be downloaded: {type(e).__name__}: {e}"
+            )
 
         return RawMessage(
             stable_id=f"telegram:{self.channel_identifier}:{msg.id}:video",
@@ -189,7 +198,8 @@ class TelegramConnector(BaseConnector):
             timestamp=self._ts(msg),
             source_type="telegram",
             content_type="video",
-            metadata={**self._base_meta(msg), "video_path": path},
+            metadata=meta,
+            fetch_failure=failure,
         )
 
     # ── document ──────────────────────────────────────────────────────────────
