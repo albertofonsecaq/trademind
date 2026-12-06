@@ -300,6 +300,7 @@
     "image": "Images (Claude Vision)",
     "video": "Video keyframes (ffmpeg + Claude Vision)",
     "url": "URLs (article extraction)",
+    "document": "Documents (PDF, PowerPoint)",
     "fetchNow": "Fetch now",
     "pause": "Pause",
     "resume": "Resume",
