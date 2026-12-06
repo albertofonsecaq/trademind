@@ -13,6 +13,7 @@ size of the repair can be checked for free before committing to the spend.
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from dataclasses import dataclass, field
 
@@ -24,6 +25,7 @@ from app.models.evidence_item import EvidenceItem
 from app.models.source_config import SourceConfig
 from app.models.workspace import Workspace
 from app.services import url_service
+from app.services.document_service import DocumentNotExtractable
 from app.services.reprocess_service import already_distilled
 
 log = logging.getLogger(__name__)
@@ -108,7 +110,14 @@ async def _repair_one(db, item: EvidenceItem, topic_scope: str, report: LinkRepa
     from app.services import ingestion_pipeline
 
     meta = dict(item.source_metadata or {})
-    fetched = await url_service.extract(meta.get("url") or "")
+    try:
+        fetched = await url_service.extract(meta.get("url") or "")
+    except DocumentNotExtractable:
+        fetched = None      # a document now, and not one to be had: not a page either
+    if isinstance(fetched, url_service.LinkedDocument):
+        # A page once, a file now: what is repaired here is a page, so the file goes.
+        _delete(fetched.path)
+        fetched = None
     # Still junk: a page in an encoding the fetcher does not read. Judging it
     # again would only pay for the same verdict on every run.
     if not fetched or url_service.looks_garbled(fetched["text"]):
@@ -131,6 +140,13 @@ async def _repair_one(db, item: EvidenceItem, topic_scope: str, report: LinkRepa
         report.repaired_on_topic += 1
     else:
         report.repaired_off_topic += 1
+
+
+def _delete(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def _message_for(item: EvidenceItem) -> RawMessage:

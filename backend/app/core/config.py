@@ -70,6 +70,14 @@ class Settings(BaseSettings):
     # logged, never shown in a reason.
     YOUTUBE_PROXY_URL: SecretStr = SecretStr("")
 
+    # Documents posted to a source: PDF and PowerPoint (#158). A file over
+    # either cap fails with its reason, never truncated. A section is one
+    # message through relevance and distillation, like a transcript chunk.
+    DOCUMENT_MAX_BYTES: int = 100 * 1024 * 1024  # 100 MB, as for video
+    DOCUMENT_MAX_PAGES: int = 300  # pages or slides: the cost ceiling
+    DOCUMENT_PDF_SECTION_PAGES: int = 10
+    DOCUMENT_PPTX_SECTION_SLIDES: int = 20
+
     # Phase 11: Stripe billing
     # Create a Product + Price in your Stripe Dashboard and paste the Price ID here.
     # The price should be recurring/monthly. Leave empty to disable Checkout.

@@ -5,11 +5,14 @@ Flow by content_type:
   text / video_transcript → relevance filter (Haiku) → distillation (Sonnet) → embed
   image                   → vision (Sonnet, combined extraction+relevance) → distillation → embed
   video                   → keyframe extraction → vision per frame → combine → distillation → embed
-  url                     → fetch content → treat as text from here
+  url                     → fetch content → treat as text from here; a PDF/PPTX link as a document
+  document                → extract sections → each section as text, its own evidence
 
 All LLM/embedding/transcription calls log usage_events.
 """
 from __future__ import annotations
+import asyncio
+import dataclasses
 import logging
 import os
 import uuid
@@ -41,6 +44,7 @@ from app.services import (
     keyframe_service,
     youtube_transcript,
     failed_message_service,
+    document_service,
 )
 from app.services.usage_service import log_usage_event
 from app.core.config import settings
@@ -191,10 +195,23 @@ async def _process_text(db: AsyncSession, msg: RawMessage, topic_scope: str) -> 
     db.add(item)
     await db.flush()
 
-    on_topic, reason, rel_usage = await relevance_service.is_on_topic(msg.text, topic_scope)
+    if msg.content_type == "document":
+        on_topic, reason = await _section_on_topic(msg, topic_scope)
+    else:
+        on_topic, reason = await _relevance(msg, msg.text, topic_scope)
     item.is_on_topic = on_topic
     item.relevance_reason = reason
 
+    if not on_topic:
+        return item
+
+    await _distill_and_embed(db, item, msg, msg.text, lang)
+    return item
+
+
+async def _relevance(msg: RawMessage, text: str, topic_scope: str) -> tuple[bool, str]:
+    """One relevance check, its cost logged as it returns."""
+    on_topic, reason, rel_usage = await relevance_service.is_on_topic(text, topic_scope)
     await log_usage_event(
         workspace_id=msg.workspace_id,
         task_type="relevance_filter",
@@ -203,12 +220,25 @@ async def _process_text(db: AsyncSession, msg: RawMessage, topic_scope: str) -> 
         output_units=rel_usage["output_tokens"],
         cost_usd=_compute_cost(settings.RELEVANCE_MODEL, rel_usage["input_tokens"], rel_usage["output_tokens"]),
     )
+    return on_topic, reason
 
-    if not on_topic:
-        return item
 
-    await _distill_and_embed(db, item, msg, msg.text, lang)
-    return item
+async def _section_on_topic(msg: RawMessage, topic_scope: str) -> tuple[bool, str]:
+    """
+    A document section's verdict, on all of it. The check reads only its first
+    relevance_service.MAX_CHARS characters, and a section can hold twenty times
+    that: it is shown the section a window of that size at a time, and the
+    section is on topic if any window is — the first one that is ends it.
+    Off topic, it gives the last window's reason.
+    """
+    size = relevance_service.MAX_CHARS
+    text = msg.text
+    on_topic, reason = False, ""
+    for start in range(0, len(text), size):
+        on_topic, reason = await _relevance(msg, text[start:start + size], topic_scope)
+        if on_topic:
+            break
+    return on_topic, reason
 
 
 async def _process_image(db: AsyncSession, msg: RawMessage, topic_scope: str) -> EvidenceItem | None:
@@ -302,8 +332,14 @@ async def keep_picture(db: AsyncSession, item: EvidenceItem, image_bytes: bytes,
     return True
 
 
-async def _process_url(db: AsyncSession, msg: RawMessage, topic_scope: str) -> EvidenceItem | None:
-    """URL: fetch content, then run through text pipeline."""
+async def _process_url(
+    db: AsyncSession, msg: RawMessage, topic_scope: str, *, read_documents: bool = False
+) -> EvidenceItem | None:
+    """
+    URL: fetch content, then run through text pipeline. A link to a document is
+    read as one only for a source that reads documents (#162); for any other it
+    is skipped, as it was before.
+    """
     meta = msg.metadata or {}
     url = meta.get("url")
     if not url:
@@ -315,7 +351,9 @@ async def _process_url(db: AsyncSession, msg: RawMessage, topic_scope: str) -> E
             return None
         return await _process_youtube_link(db, msg, video_id, topic_scope)
 
-    fetched = await url_service.extract(url)
+    fetched = await url_service.extract(url, documents=read_documents)
+    if isinstance(fetched, url_service.LinkedDocument):
+        return await _process_linked_document(db, msg, fetched, topic_scope)
     if not fetched:
         return None
 
@@ -340,6 +378,27 @@ async def _process_url(db: AsyncSession, msg: RawMessage, topic_scope: str) -> E
 
     await judge_link(db, item, msg, topic_scope)
     return item
+
+
+async def _process_linked_document(
+    db: AsyncSession, msg: RawMessage, document: url_service.LinkedDocument, topic_scope: str
+) -> EvidenceItem | None:
+    """
+    A link to a PDF or PowerPoint file (#162): read like a posted document, its
+    sections under the link's own id, "...:url:{i}:document:section_{n}".
+    The file was downloaded for this alone, so it goes once it has been read.
+    """
+    try:
+        return await process_document(
+            db, dataclasses.replace(msg, stable_id=f"{msg.stable_id}:document"),
+            document.path, topic_scope,
+            mime_type=document.mime_type, file_name=document.file_name,
+        )
+    finally:
+        try:
+            os.unlink(document.path)
+        except OSError:
+            pass
 
 
 async def judge_link(
@@ -491,6 +550,129 @@ async def analyse_video(msg: RawMessage, video_path: str) -> dict:
     )
 
 
+async def _process_telegram_document(
+    db: AsyncSession, msg: RawMessage, topic_scope: str
+) -> EvidenceItem | None:
+    """
+    A file posted to a Telegram channel (#161). The downloaded file is deleted
+    by process_message, whatever happens here.
+    """
+    meta = msg.metadata or {}
+    path = meta.get("document_path")
+    if not path or not os.path.exists(path):
+        return None
+    return await process_document(
+        db, msg, path, topic_scope,
+        mime_type=meta.get("mime_type"), file_name=meta.get("file_name"),
+    )
+
+
+async def process_document(
+    db: AsyncSession,
+    msg: RawMessage,
+    path: str,
+    topic_scope: str,
+    *,
+    mime_type: str | None = None,
+    file_name: str | None = None,
+) -> EvidenceItem | None:
+    """
+    The document at `path`, read into sections, each processed as its own
+    message: relevance, distillation if on topic, its own evidence item of type
+    "document" (#158). Every path a document arrives by comes through here — a
+    file posted to a channel, a link to one — with `msg` the message it arrived
+    in. A section's stable id is `msg.stable_id` + ":section_{n}", so `msg`'s
+    stable id is the document's own, e.g. "telegram:{channel}:{msg_id}:document".
+
+    A document that cannot be read raises DocumentNotExtractable, which the
+    caller records as a failed message with its reason (ADR 0005, 0012).
+
+    Each section has its own savepoint, as each chunk of a linked video does:
+    one failed section must not undo the others, or the next attempt pays for
+    them again. A section that fails is logged and the rest go on; then, if any
+    failed, SectionsFailed is raised, so the document is recorded and retried
+    as a whole (ADR 0005) — its stored sections are skipped then as duplicates,
+    which process_in_savepoint keeps for it. A failure that ends the run is
+    raised at once. Does not delete the file: whoever downloaded it does.
+    """
+    name = file_name or os.path.basename(path)
+    document = await asyncio.to_thread(
+        document_service.extract_document, path, mime_type=mime_type, file_name=name
+    )
+    first: EvidenceItem | None = None
+    failures: list[tuple[str, Exception]] = []
+    for section in document.sections:
+        part = _section_message(msg, document, section, name)
+        try:
+            async with db.begin_nested():
+                item = await _process_section(db, part, topic_scope)
+        except IntegrityError:
+            # Stored by something else between the duplicate check and the insert.
+            continue
+        except Exception as e:
+            if is_fatal_for_run(e):
+                raise
+            log.error("Pipeline error for %s: %s", part.stable_id, e, exc_info=True)
+            failures.append((part.stable_id, e))
+            continue
+        first = first or item
+    if failures:
+        raise SectionsFailed(name, len(document.sections), failures)
+    return first
+
+
+class SectionsFailed(Exception):
+    """
+    Some sections of a document failed, after every other was processed. The
+    sections stored are kept (see process_in_savepoint) and the document is
+    recorded as a failed message: retried as a whole, it pays only for the
+    sections that failed. Its message names them, and the first one's error.
+    """
+
+    def __init__(self, file_name: str, total: int, failures: list[tuple[str, Exception]]):
+        first_id, first = failures[0]
+        ids = ", ".join(stable_id.rsplit(":", 1)[-1] for stable_id, _ in failures)
+        super().__init__(
+            f"{len(failures)} of {total} sections of {file_name} failed ({ids}); "
+            f"{first_id.rsplit(':', 1)[-1]}: {type(first).__name__}: {first}"
+        )
+        self.failures = failures
+
+
+def _section_message(
+    msg: RawMessage,
+    document: document_service.ExtractedDocument,
+    section: document_service.DocumentSection,
+    file_name: str,
+) -> RawMessage:
+    """One section of a document as a message of its own, credited to the message the document came in."""
+    # The temp file is deleted once the document is processed: its path means nothing later.
+    meta = {k: v for k, v in (msg.metadata or {}).items() if k not in _DOWNLOAD_KEYS}
+    return dataclasses.replace(
+        msg,
+        stable_id=f"{msg.stable_id}:section_{section.index}",
+        text=section.text,
+        content_type="document",
+        metadata={
+            **meta,
+            "caption": msg.text,
+            "file_name": file_name,
+            "unit": document.unit,
+            "first": section.first,
+            "last": section.last,
+            "page_count": document.page_count,
+        },
+        fetch_failure=None,
+    )
+
+
+async def _process_section(db: AsyncSession, part: RawMessage, topic_scope: str) -> EvidenceItem | None:
+    if await _is_duplicate(db, part.workspace_id, part.stable_id):
+        log.debug("Skipping duplicate: %s", part.stable_id)
+        return None
+    return await _process_text(db, part, topic_scope)
+
+
 def _video_evidence(msg: RawMessage, **fields) -> EvidenceItem:
     """A Telegram video's evidence: what is the same whether or not it was analysed."""
     # The temp file is deleted once the video is processed: its path means nothing later.
@@ -513,35 +695,71 @@ async def process_message(
     db: AsyncSession,
     msg: RawMessage,
     topic_scope: str,
+    *,
+    read_documents: bool = False,
 ) -> EvidenceItem | None:
     """
     Route a raw message through the correct pipeline branch based on content_type.
     Returns the created EvidenceItem, or None if skipped.
     Does NOT commit — caller is responsible.
+
+    `read_documents` is the source's `document` filter (reads_documents): a
+    link to a document is read only with it.
     """
     try:
         if msg.fetch_failure is not None:
             # Its connector could not fetch its content: recorded by the caller
             # as a failed message, which a refusal makes wait (#125, #126).
             raise msg.fetch_failure
-        return await _route(db, msg, topic_scope)
+        return await _route(db, msg, topic_scope, read_documents)
     finally:
         # The connector downloaded it before the pipeline saw it: a duplicate
         # skipped here used to leave its file behind, once per backfilled video (#97).
         discard_download(msg)
 
 
-def discard_download(msg: RawMessage) -> None:
-    """Delete the temp file a connector downloaded a video to, if there is one."""
-    video_path = (msg.metadata or {}).get("video_path")
-    if video_path and os.path.exists(video_path):
+async def process_in_savepoint(
+    db: AsyncSession, msg: RawMessage, topic_scope: str, *, read_documents: bool = False
+) -> EvidenceItem | None:
+    """
+    process_message in a savepoint of its own, so a failed message undoes only
+    itself and leaves the shared session usable (#2). Every loop over fetched
+    messages comes through here.
+
+    A document some of whose sections failed is the one exception: the
+    savepoint is kept, so the sections it stored stay stored, and then its
+    SectionsFailed is raised for the caller to record the document as failed.
+    """
+    partly: SectionsFailed | None = None
+    async with db.begin_nested():
         try:
-            os.unlink(video_path)
-        except OSError:
-            pass
+            item = await process_message(db, msg, topic_scope, read_documents=read_documents)
+        except SectionsFailed as e:
+            partly = e
+    if partly is not None:
+        raise partly
+    return item
 
 
-async def _route(db: AsyncSession, msg: RawMessage, topic_scope: str) -> EvidenceItem | None:
+# Where a connector puts the temp file it downloaded a message's media to.
+_DOWNLOAD_KEYS = ("video_path", "document_path")
+
+
+def discard_download(msg: RawMessage) -> None:
+    """Delete the temp file a connector downloaded a video or a document to, if there is one."""
+    meta = msg.metadata or {}
+    for key in _DOWNLOAD_KEYS:
+        path = meta.get(key)
+        if path and os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+async def _route(
+    db: AsyncSession, msg: RawMessage, topic_scope: str, read_documents: bool = False
+) -> EvidenceItem | None:
     # Pre-pipeline cost (Whisper, in the YouTube connector) is logged before
     # anything can return: the call already happened upstream to produce this
     # message, so it is owed even if the message turns out to be a duplicate we
@@ -572,9 +790,11 @@ async def _route(db: AsyncSession, msg: RawMessage, topic_scope: str) -> Evidenc
     if ct == "image":
         return await _process_image(db, msg, topic_scope)
     if ct == "url":
-        return await _process_url(db, msg, topic_scope)
+        return await _process_url(db, msg, topic_scope, read_documents=read_documents)
     if ct == "video":
         return await _process_video(db, msg, topic_scope)
+    if ct == "document":
+        return await _process_telegram_document(db, msg, topic_scope)
 
     log.warning("Unknown content_type '%s' for %s — skipping", ct, msg.stable_id)
     return None
@@ -618,9 +838,22 @@ def _content_type_allowed(msg: RawMessage, filters: dict) -> bool:
     """Check whether the message content_type is enabled in the source's filters."""
     mapping = {
         "text": "text", "video_transcript": "video", "youtube_video": "video",
-        "image": "image", "url": "url", "video": "video",
+        "image": "image", "url": "url", "video": "video", "document": "document",
     }
-    return filters.get(mapping.get(msg.content_type, "text"), True)
+    key = mapping.get(msg.content_type, "text")
+    if key == "document":
+        return reads_documents(filters)
+    # The other keys keep their old default: a YouTube source's filters may not name `video`.
+    return bool(filters.get(key, True))
+
+
+def reads_documents(filters: dict) -> bool:
+    """
+    Whether a source reads documents, posted or linked to (#161, #162). A source
+    saved before documents existed has no `document` key, and for it they are
+    off, as the connector reads it.
+    """
+    return bool(filters.get("document", False))
 
 
 @dataclass(frozen=True)
@@ -668,7 +901,9 @@ async def run_fetch_pipeline(
     try:
         # What failed before comes first, so a fixed bug's casualties are picked
         # back up before anything new is fetched (#96, ADR 0005).
-        retried, retry_failed = await _retry_failed_messages(db, connector, source_id, topic_scope)
+        retried, retry_failed = await _retry_failed_messages(
+            db, connector, source_id, topic_scope, read_documents=reads_documents(filters)
+        )
         count += retried
         failed += retry_failed
 
@@ -685,8 +920,9 @@ async def run_fetch_pipeline(
                 # loaded object, including the SourceConfig rows our caller is still
                 # iterating, which then blow up on attribute access (#2). A savepoint
                 # undoes only this message.
-                async with db.begin_nested():
-                    item = await process_message(db, msg, topic_scope)
+                item = await process_in_savepoint(
+                    db, msg, topic_scope, read_documents=reads_documents(filters)
+                )
                 if item:
                     count += 1
             except IntegrityError:
@@ -747,7 +983,8 @@ async def run_fetch_pipeline(
 
 
 async def _retry_failed_messages(
-    db: AsyncSession, connector, source_id: uuid.UUID, topic_scope: str
+    db: AsyncSession, connector, source_id: uuid.UUID, topic_scope: str,
+    *, read_documents: bool = False,
 ) -> tuple[int, int]:
     """
     Fetch each of a source's recorded failures again and process it.
@@ -785,8 +1022,7 @@ async def _retry_failed_messages(
         row_failed = False
         for msg in msgs:
             try:
-                async with db.begin_nested():
-                    item = await process_message(db, msg, topic_scope)
+                item = await process_in_savepoint(db, msg, topic_scope, read_documents=read_documents)
             except IntegrityError:
                 # Stored by something else between the duplicate check and the insert.
                 continue

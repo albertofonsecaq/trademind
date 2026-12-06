@@ -493,7 +493,7 @@ function SourcePanel({ source, workspaceId, workspacePaused, connectionBlocked, 
           </select>
 
           <label style={lbl}>{t("sources.contentFilters")}</label>
-          {(["text", "image", "video", "url"] as const).map((key) => (
+          {(["text", "image", "video", "url", "document"] as const).map((key) => (
             <label key={key} style={{ display: "flex", alignItems: "center", gap: "0.4rem", fontSize: "0.83rem", cursor: "pointer" }}>
               <input type="checkbox" checked={!!filters[key]}
                 onChange={(e) => setFilters((f) => ({ ...f, [key]: e.target.checked }))} />
@@ -696,7 +696,7 @@ function SourceRow({
       )}
 
       <div style={{ display: "flex", gap: "0.3rem", marginTop: "0.3rem", flexWrap: "wrap" }}>
-        {(["text", "image", "video", "url"] as const).filter((k) => source.content_filters?.[k]).map((k) => (
+        {(["text", "image", "video", "url", "document"] as const).filter((k) => source.content_filters?.[k]).map((k) => (
           <span key={k} style={{ ...pill, padding: "1px 6px", background: "#f0f4ff", color: "#1a1a2e", border: "1px solid #d0d8ff" }}>
             {t(`sources.${k}`)}
           </span>
@@ -761,7 +761,7 @@ export function AdminSources() {
   const [newIdentifier, setNewIdentifier] = useState("");
   const [newConnId, setNewConnId] = useState("");
   const [newCadence, setNewCadence] = useState("hourly");
-  const [newFilters, setNewFilters] = useState({ text: true, image: false, video: false, url: false });
+  const [newFilters, setNewFilters] = useState({ text: true, image: false, video: false, url: false, document: false });
   const [newBackfillDate, setNewBackfillDate] = useState("");
   const [addingSource, setAddingSource] = useState(false);
   const [addError, setAddError] = useState("");
@@ -807,8 +807,8 @@ export function AdminSources() {
     setNewIdentifier("");
     setAddError("");
     setNewFilters(type === "youtube"
-      ? { text: false, image: false, video: true, url: false }
-      : { text: true, image: false, video: false, url: false }
+      ? { text: false, image: false, video: true, url: false, document: false }
+      : { text: true, image: false, video: false, url: false, document: false }
     );
   };
 
@@ -1109,7 +1109,7 @@ export function AdminSources() {
 
               <label style={lbl}>{t("sources.contentFilters")}</label>
               <p style={{ margin: "0 0 0.4rem", fontSize: "0.76rem", color: "#888" }}>{t("sources.contentFiltersNote")}</p>
-              {(["text", "image", "video", "url"] as const).map((key) => (
+              {(["text", "image", "video", "url", "document"] as const).map((key) => (
                 <label key={key} style={{ display: "flex", alignItems: "center", gap: "0.4rem", fontSize: "0.83rem", cursor: "pointer", marginBottom: "0.25rem" }}>
                   <input type="checkbox" checked={newFilters[key]} onChange={(e) => setNewFilters((f) => ({ ...f, [key]: e.target.checked }))} />
                   {t(`sources.${key}`)}

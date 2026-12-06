@@ -135,7 +135,7 @@ export function TelegramConnect() {
           label: d.name,
           platform_connection_id: connectionId,
           fetch_cadence: "hourly",
-          content_filters: { text: true, image: false, video: false, url: false },
+          content_filters: { text: true, image: false, video: false, url: false, document: false },
           backfill_start_date: backfillDate ? new Date(backfillDate).toISOString() : null,
         })
       ));

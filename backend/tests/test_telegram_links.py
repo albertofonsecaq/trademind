@@ -79,7 +79,7 @@ def pages(monkeypatch):
     known: dict[str, dict] = {}
     fetched: list[str] = []
 
-    async def _extract(url):
+    async def _extract(url, *, documents=False):
         fetched.append(url)
         return known.get(url)
 

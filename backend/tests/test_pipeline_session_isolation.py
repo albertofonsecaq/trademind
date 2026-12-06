@@ -65,11 +65,11 @@ def pipeline(monkeypatch):
     return run
 
 
-async def _ok(db, msg, topic_scope):
+async def _ok(db, msg, topic_scope, **_):
     return SimpleNamespace(id=uuid.uuid4())
 
 
-async def _fails_on_second(db, msg, topic_scope):
+async def _fails_on_second(db, msg, topic_scope, **_):
     if msg.stable_id.endswith(":2"):
         raise RuntimeError("relevance check failed (e.g. a provider 401)")
     return SimpleNamespace(id=uuid.uuid4())

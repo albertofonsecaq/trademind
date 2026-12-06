@@ -219,3 +219,68 @@ class TestGarbledLinkEvidence:
         assert report.already_distilled == [item.stable_id]
         assert distilled == []
         assert (await reread(db_session, item)).content == _ARTICLE
+
+
+class TestALinkThatNowAnswersWithADocument:
+    """
+    url_service.extract hands back a downloaded file, or raises, for a document
+    (#162): neither is a page, so the repair leaves the row as it is, deletes
+    the file, and names the link as unfetchable. Offline: the session is faked.
+    """
+
+    @pytest.fixture
+    def garbled(self, offline_pipeline):
+        import uuid
+        from app.models.workspace import Workspace
+        from tests.conftest import FakeSession
+
+        source_id = uuid.uuid4()
+        item = EvidenceItem(
+            workspace_id=uuid.uuid4(), source_config_id=source_id,
+            stable_id="telegram:chan:42:url:0", source_type="telegram", type="url",
+            content=_as_the_bug_stored_it(_ARTICLE), confidence=0.9, is_on_topic=False,
+            source_metadata={"url": _URL, "title": "junk", "message_id": 42},
+        )
+        db = FakeSession(rows={EvidenceItem: [item], Workspace: "stocks"})
+        return db, source_id, item
+
+    async def test_a_downloaded_document_is_deleted_and_the_row_left_alone(
+        self, garbled, monkeypatch, tmp_path, offline_pipeline
+    ):
+        db, source_id, item = garbled
+        junk = item.content
+        downloaded = tmp_path / "download.pdf"
+        downloaded.write_bytes(b"%PDF-1.4")
+
+        async def _extract(url, *, documents=False):
+            return url_service.LinkedDocument(
+                path=str(downloaded), mime_type="application/pdf", file_name="x.pdf"
+            )
+
+        monkeypatch.setattr(url_service, "extract", _extract)
+
+        report = await link_repair_service.repair_garbled_links(db, source_config_id=source_id)
+
+        assert report.unfetchable == [item.stable_id]
+        assert report.errors == 0
+        assert item.content == junk
+        assert not downloaded.exists()
+        assert offline_pipeline.added == []
+
+    async def test_a_document_it_could_not_download_is_unfetchable(
+        self, garbled, monkeypatch, offline_pipeline
+    ):
+        from app.services.document_service import DocumentNotExtractable, FailureReason
+
+        db, source_id, item = garbled
+
+        async def _extract(url, *, documents=False):
+            raise DocumentNotExtractable(FailureReason.TOO_BIG, "Document x.pdf is too big")
+
+        monkeypatch.setattr(url_service, "extract", _extract)
+
+        report = await link_repair_service.repair_garbled_links(db, source_config_id=source_id)
+
+        assert report.unfetchable == [item.stable_id]
+        assert report.errors == 0
+        assert offline_pipeline.added == []

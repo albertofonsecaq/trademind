@@ -99,7 +99,7 @@ async def setup(db_session, monkeypatch):
 
     already_stored: set[str] = set()
 
-    async def _process(db, msg, topic_scope):
+    async def _process(db, msg, topic_scope, **_):
         if msg.stable_id in failing:
             raise failing[msg.stable_id]
         if msg.stable_id in already_stored:
