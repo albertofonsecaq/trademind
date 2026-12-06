@@ -108,3 +108,16 @@ class TestTheConnectorHandsOverAVideo:
 
         (download,) = started
         assert not Path(download).exists()
+
+    async def test_a_cancellation_goes_on_even_when_its_file_cannot_be_deleted(self):
+        # The cleanup failing must not put its own error in the cancellation's place.
+        c = _connector({"video": True}, [_telegram_video(42)], {})
+
+        async def _cancelled_and_gone(media, path):
+            Path(path).unlink()              # nothing left for the cleanup to delete
+            raise asyncio.CancelledError
+
+        c.fake_client.download_media = _cancelled_and_gone
+
+        with pytest.raises(asyncio.CancelledError):
+            await _fetched(c)

@@ -4,6 +4,7 @@ Supports text, images, URLs, video messages and documents (PDF, PowerPoint).
 Content types are gated by content_filters so media is only downloaded when enabled.
 """
 from __future__ import annotations
+import contextlib
 import logging
 import os
 import re
@@ -397,7 +398,9 @@ async def _download_to_temp(client: TelegramClient, media, suffix: str) -> str:
     try:
         await client.download_media(media, tmp.name)
     except BaseException:
-        os.unlink(tmp.name)
+        # Its own failure would take the place of what stopped the download.
+        with contextlib.suppress(OSError):
+            os.unlink(tmp.name)
         raise
     return tmp.name
 
