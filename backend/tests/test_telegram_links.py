@@ -14,12 +14,14 @@ before anything is paid to transcribe it again.
 """
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import pytest
 
 from app.connectors.base import RawMessage
 from app.models.evidence_item import EvidenceItem
-from app.services import ingestion_pipeline, transcription_service, youtube_transcript
+from app.models.failed_message import FailedMessage
+from app.services import failed_message_service, ingestion_pipeline, transcription_service, youtube_transcript
 from tests.conftest import FakeSession
 
 _ARTICLE = "EURUSD broke above the weekly range on the ECB decision. " * 5
@@ -389,14 +391,22 @@ class _Workspace(FakeWorkspace):
     """
     A FakeWorkspace whose savepoints undo what they added when rolled back, and
     whose evidence keeps its metadata: what a retry finds after a run in which
-    some chunks were stored and one was not.
+    some chunks were stored and one was not. It remembers failed messages too,
+    as they are recorded, counted and resolved.
+
+    It is about one video: the held check is answered with the chunks under
+    youtube_transcript.stable_id_prefix(video), not by reading the LIKE pattern
+    the query binds, which is escaped and is Postgres's to match (see
+    TestTheHeldCheckAgainstARealDatabase).
     """
 
-    def __init__(self):
+    def __init__(self, video: str = _VIDEO):
         super().__init__()
         self.items: list[EvidenceItem] = []
+        self._prefix = youtube_transcript.stable_id_prefix(video)
         self._register = self._rows[EvidenceItem]
         self._rows[EvidenceItem] = self._answer
+        self._rows[FailedMessage] = self._failed
 
     def add(self, obj):
         super().add(obj)
@@ -405,9 +415,18 @@ class _Workspace(FakeWorkspace):
 
     def _answer(self, statement):
         if statement.column_descriptions[0]["name"] == "source_metadata":
-            prefix = next(v for v in statement.compile().params.values() if isinstance(v, str))
-            return [e.source_metadata for e in self.items if e.stable_id.startswith(prefix)]
+            return [e.source_metadata for e in self.items if e.stable_id.startswith(self._prefix)]
         return self._register(statement)
+
+    @property
+    def failed(self) -> list[FailedMessage]:
+        return [r for r in self.added if isinstance(r, FailedMessage) and r not in self.deleted]
+
+    def _failed(self, statement):
+        ids = [v for v in statement.compile().params.values() if isinstance(v, str)]
+        if ids:
+            return [r for r in self.failed if r.stable_id in ids]
+        return [r for r in self.failed if r.given_up_at is None]
 
     def begin_nested(self):
         workspace = self
@@ -429,59 +448,69 @@ class _Workspace(FakeWorkspace):
         return _Savepoint()
 
 
+@pytest.fixture
+def failing(monkeypatch):
+    """Distillation raises for any chunk whose stable id is listed; chunks of five minutes."""
+    ids: list[str] = []
+
+    async def _distill(db, item, msg, text, lang):
+        if item.stable_id in ids:
+            raise RuntimeError("distillation failed")
+
+    monkeypatch.setattr(ingestion_pipeline, "_distill_and_embed", _distill)
+    monkeypatch.setattr(youtube_transcript.settings, "YOUTUBE_CHUNK_SECONDS", 300)
+    return ids
+
+
+_CHUNKS = [f"youtube:{_VIDEO}:chunk_{i}" for i in range(3)]
+
+
+async def _first_attempt(db, failing, link):
+    """The link's first attempt, chunk_1 failing, recorded as a fetch records it."""
+    failing.append(f"youtube:{_VIDEO}:chunk_1")
+    with pytest.raises(ingestion_pipeline.ChunksFailed) as failure:
+        await ingestion_pipeline.process_in_savepoint(db, link, "forex")
+    failing.clear()
+    await failed_message_service.record_failure(db, link, failure.value)
+
+
 class TestALinkedVideoSomeOfWhoseChunksFailed:
     """
     #165: the link is a failed message, the chunks stored stay stored, and its
     retry stores the chunks that are missing, skipping the others as duplicates.
     """
 
-    @pytest.fixture
-    def failing(self, monkeypatch):
-        """Distillation raises for any chunk whose stable id is listed."""
-        ids: list[str] = []
-
-        async def _distill(db, item, msg, text, lang):
-            if item.stable_id in ids:
-                raise RuntimeError("distillation failed")
-
-        monkeypatch.setattr(ingestion_pipeline, "_distill_and_embed", _distill)
-        monkeypatch.setattr(youtube_transcript.settings, "YOUTUBE_CHUNK_SECONDS", 300)
-        return ids
-
-    _CHUNKS = [f"youtube:{_VIDEO}:chunk_{i}" for i in range(3)]
-
-    async def _first_attempt(self, db, failing):
-        failing.append(f"youtube:{_VIDEO}:chunk_1")
-        with pytest.raises(ingestion_pipeline.ChunksFailed):
-            await ingestion_pipeline.process_in_savepoint(db, _link(_WATCH), "forex")
-        failing.clear()
-
     async def test_the_chunks_stored_stay_stored(self, videos, failing):
         videos["captions"][_VIDEO] = _captions(12)
         db = _Workspace()
 
-        await self._first_attempt(db, failing)
+        failing.append(_CHUNKS[1])
 
-        assert db.held == [self._CHUNKS[0], self._CHUNKS[2]]
+        with pytest.raises(ingestion_pipeline.ChunksFailed):
+            await ingestion_pipeline.process_in_savepoint(db, _link(_WATCH), "forex")
+
+        assert db.held == [_CHUNKS[0], _CHUNKS[2]]
         # The link's own savepoint is released, not rolled back, around them.
         assert db.savepoints[-1] == "release"
 
     async def test_its_retry_stores_the_missing_chunk_and_skips_the_others(self, videos, failing):
         videos["captions"][_VIDEO] = _captions(12)
         db = _Workspace()
-        await self._first_attempt(db, failing)
+        link = _link(_WATCH)
+        await _first_attempt(db, failing, link)
 
-        item = await ingestion_pipeline.process_in_savepoint(db, _link(_WATCH), "forex")
+        item = await ingestion_pipeline.process_in_savepoint(db, link, "forex")
 
-        assert item.stable_id == self._CHUNKS[1]
-        assert sorted(db.held) == self._CHUNKS
+        assert item.stable_id == _CHUNKS[1]
+        assert sorted(db.held) == _CHUNKS
 
     async def test_a_retry_with_captions_pays_nothing(self, videos, failing, usage_log):
         videos["captions"][_VIDEO] = _captions(12)
         db = _Workspace()
-        await self._first_attempt(db, failing)
+        link = _link(_WATCH)
+        await _first_attempt(db, failing, link)
 
-        await ingestion_pipeline.process_in_savepoint(db, _link(_WATCH), "forex")
+        await ingestion_pipeline.process_in_savepoint(db, link, "forex")
 
         assert videos["asked"] == [("captions", _VIDEO), ("captions", _VIDEO)]
         assert [e for e in usage_log.added if e.task_type == "transcription"] == []
@@ -492,26 +521,110 @@ class TestALinkedVideoSomeOfWhoseChunksFailed:
         """
         Whisper's transcript is not kept anywhere but in the chunks it became,
         and the missing chunk's text is in none of them: the only way to it is
-        to transcribe the video again. Bounded by ADR 0005's three attempts.
+        to transcribe the video again. Only the failed link's own retry does.
         """
-        from decimal import Decimal
-
         videos["whisper"][_WATCH] = (_captions(12), Decimal("0.072"))
         db = _Workspace()
-        await self._first_attempt(db, failing)
+        link = _link(_WATCH)
+        await _first_attempt(db, failing, link)
 
-        await ingestion_pipeline.process_in_savepoint(db, _link(_WATCH), "forex")
+        await ingestion_pipeline.process_in_savepoint(db, link, "forex")
 
         assert [a for a in videos["asked"] if a[0] == "whisper"] == [("whisper", _WATCH)] * 2
         transcription = [e.cost_usd for e in usage_log.added if e.task_type == "transcription"]
         assert transcription == [Decimal("0.072"), Decimal("0.072")]
-        assert sorted(db.held) == self._CHUNKS
+        assert sorted(db.held) == _CHUNKS
+
+    async def test_a_new_link_to_a_video_held_in_part_takes_it_for_held(self, videos, failing):
+        """
+        Only the failed link's retry fills the gap. Any other link to the video,
+        asking for it again, would pay Whisper again every time it was linked.
+        """
+        videos["whisper"][_WATCH] = (_captions(12), Decimal("0.072"))
+        db = _Workspace()
+        await _first_attempt(db, failing, _link(_WATCH))
+        videos["asked"].clear()
+
+        again = await ingestion_pipeline.process_in_savepoint(
+            db, _link(_WATCH, stable_id="telegram:@chan:57:url:0"), "forex"
+        )
+
+        assert again is None
+        assert videos["asked"] == []
+        assert db.held == [_CHUNKS[0], _CHUNKS[2]]
+
+    async def test_the_failed_link_given_up_takes_it_for_held(self, videos, failing):
+        videos["whisper"][_WATCH] = (_captions(12), Decimal("0.072"))
+        db = _Workspace()
+        link = _link(_WATCH)
+        await _first_attempt(db, failing, link)
+        await failed_message_service.give_up(db, db.failed[0], "given up")
+        videos["asked"].clear()
+
+        again = await ingestion_pipeline.process_in_savepoint(db, link, "forex")
+
+        assert again is None
+        assert videos["asked"] == []
+
+    async def test_whisper_is_paid_for_a_video_no_more_times_than_its_attempts_whoever_links_it(
+        self, videos, failing, monkeypatch
+    ):
+        """
+        A chunk that never stores: every fetch retries the failed link and
+        meets a new link to the same video. Whisper is paid on the first
+        attempt and on each retry, until the third failure gives the link up
+        (ADR 0005); the new links pay nothing. The id has a `_` in it.
+        """
+        from types import SimpleNamespace
+        from app.models.failed_message import MAX_ATTEMPTS
+
+        video = "ab_cdefghij"
+        watch = f"https://www.youtube.com/watch?v={video}"
+        videos["whisper"][watch] = (_captions(12), Decimal("0.072"))
+        failing.append(f"youtube:{video}:chunk_1")
+        source_id, workspace_id = uuid.uuid4(), uuid.uuid4()
+        first = _link(watch, source_config_id=source_id, workspace_id=workspace_id)
+
+        class _Connector:
+            def __init__(self):
+                self.fetches = 0
+
+            async def fetch_new(self, position):
+                self.fetches += 1
+                yield first if self.fetches == 1 else _link(
+                    watch, stable_id=f"telegram:@chan:{100 + self.fetches}:url:0",
+                    source_config_id=source_id, workspace_id=workspace_id,
+                )
+
+            async def fetch_again(self, stable_id):
+                return [first] if stable_id == first.stable_id else None
+
+            def repaired_position(self):
+                return None
+
+        connector = _Connector()
+        monkeypatch.setattr(ingestion_pipeline, "_build_connector", lambda source: connector)
+        source = SimpleNamespace(
+            id=source_id, content_filters={}, last_fetched_id=None,
+            last_fetched_item_at=None, platform_connection_id=uuid.uuid4(),
+        )
+        db = _Workspace(video)
+
+        for _ in range(MAX_ATTEMPTS + 3):
+            await ingestion_pipeline.run_fetch_pipeline(
+                db, source=source, workspace=SimpleNamespace(topic_scope="forex")
+            )
+
+        assert connector.fetches == MAX_ATTEMPTS + 3
+        assert [a for a in videos["asked"] if a[0] == "whisper"] == [("whisper", watch)] * MAX_ATTEMPTS
+        (row,) = db.failed
+        assert (row.stable_id, row.attempts) == (first.stable_id, MAX_ATTEMPTS)
+        assert row.given_up_at is not None
 
     async def test_a_fetch_records_the_link_as_failed_naming_the_video_and_chunk(
         self, videos, failing, monkeypatch
     ):
         from types import SimpleNamespace
-        from app.models.failed_message import FailedMessage
 
         videos["captions"][_VIDEO] = _captions(12)
         failing.append(f"youtube:{_VIDEO}:chunk_1")
@@ -536,18 +649,19 @@ class TestALinkedVideoSomeOfWhoseChunksFailed:
         )
 
         assert (outcome.ingested, outcome.failed) == (0, 1)
-        (recorded,) = [r for r in db.added if isinstance(r, FailedMessage)]
+        (recorded,) = db.failed
         assert recorded.stable_id == link.stable_id
         assert f"chunks of video {_VIDEO} failed (chunk_1)" in recorded.error
-        assert db.held == [self._CHUNKS[0], self._CHUNKS[2]]
+        assert db.held == [_CHUNKS[0], _CHUNKS[2]]
 
     async def test_once_every_chunk_is_stored_the_video_is_held_and_not_asked_for(
         self, videos, failing
     ):
         videos["captions"][_VIDEO] = _captions(12)
         db = _Workspace()
-        await self._first_attempt(db, failing)
-        await ingestion_pipeline.process_in_savepoint(db, _link(_WATCH), "forex")
+        link = _link(_WATCH)
+        await _first_attempt(db, failing, link)
+        await ingestion_pipeline.process_in_savepoint(db, link, "forex")
         videos["asked"].clear()
 
         again = await ingestion_pipeline.process_in_savepoint(
@@ -569,22 +683,26 @@ class TestTheHeldCheckAgainstARealDatabase:
 
     _ID = "ab_cdefghij"
 
-    async def _hold(self, db_session, source, stable_id, chunk_count=None):
+    async def _hold(self, db_session, source, stable_id, chunk_count=None, linked_from=None):
         from datetime import datetime, timezone
+
+        metadata = None
+        if chunk_count is not None:
+            metadata = {"chunk_count": chunk_count, "linked_from": linked_from}
 
         db_session.add(EvidenceItem(
             id=uuid.uuid4(), workspace_id=source.workspace_id,
             source_config_id=source.id, stable_id=stable_id,
             source_type="youtube", type="video_transcript", content="EURUSD",
             confidence=1.0, message_timestamp=datetime(2026, 10, 1, tzinfo=timezone.utc),
-            source_metadata=None if chunk_count is None else {"chunk_count": chunk_count},
+            source_metadata=metadata,
         ))
         await db_session.flush()
 
-    def _link_for(self, source):
+    def _link_for(self, source, **over):
         return _link(
             f"https://youtu.be/{self._ID}",
-            source_config_id=source.id, workspace_id=source.workspace_id,
+            source_config_id=source.id, workspace_id=source.workspace_id, **over,
         )
 
     async def test_any_chunk_of_the_video_counts_as_held(self, db_session, videos):
@@ -598,18 +716,42 @@ class TestTheHeldCheckAgainstARealDatabase:
         assert item is None
         assert videos["asked"] == []
 
-    async def test_a_video_held_in_part_is_asked_for_again(self, db_session, videos):
+    async def _held_in_part_by(self, db_session, source, link):
+        """Chunks 0 and 2 of 3, stored by `link`, whose failure is being retried."""
+        for i in (0, 2):
+            await self._hold(
+                db_session, source, f"youtube:{self._ID}:chunk_{i}", chunk_count=3,
+                linked_from=link.stable_id,
+            )
+        await failed_message_service.record_failure(db_session, link, RuntimeError("chunk_1 failed"))
+
+    async def test_a_video_held_in_part_is_asked_for_again_by_the_failed_links_retry(
+        self, db_session, videos
+    ):
         """#165: chunks that say the transcript had more of them than are held."""
         from tests.conftest import make_source
 
         source = await make_source(db_session)
-        await self._hold(db_session, source, f"youtube:{self._ID}:chunk_0", chunk_count=3)
-        await self._hold(db_session, source, f"youtube:{self._ID}:chunk_2", chunk_count=3)
+        link = self._link_for(source)
+        await self._held_in_part_by(db_session, source, link)
 
         with pytest.raises(youtube_transcript.NoTranscript):
-            await ingestion_pipeline.process_message(db_session, self._link_for(source), "forex")
+            await ingestion_pipeline.process_message(db_session, link, "forex")
 
         assert videos["asked"][0] == ("captions", self._ID)
+
+    async def test_a_video_held_in_part_is_held_for_any_other_link(self, db_session, videos):
+        from tests.conftest import make_source
+
+        source = await make_source(db_session)
+        await self._held_in_part_by(db_session, source, self._link_for(source))
+
+        item = await ingestion_pipeline.process_message(
+            db_session, self._link_for(source, stable_id="telegram:@chan:57:url:0"), "forex"
+        )
+
+        assert item is None
+        assert videos["asked"] == []
 
     async def test_a_video_held_whole_is_not_asked_for(self, db_session, videos):
         from tests.conftest import make_source

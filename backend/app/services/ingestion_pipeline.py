@@ -73,16 +73,8 @@ async def _is_duplicate(db: AsyncSession, workspace_id: uuid.UUID, stable_id: st
     return result.scalar_one_or_none() is not None
 
 
-async def _holds_video(db: AsyncSession, workspace_id: uuid.UUID, video_id: str) -> bool:
-    """
-    Whether this video's transcript is already evidence here, whole.
-
-    Every chunk records how many chunks its transcript had (#165), so a video
-    some of whose chunks failed is not taken for held: a retry of the link
-    that failed must fetch the transcript again for the missing ones. A chunk
-    stored before chunks recorded that is taken for the whole video, as every
-    chunk was before.
-    """
+async def _held_chunks(db: AsyncSession, workspace_id: uuid.UUID, video_id: str) -> list[dict | None]:
+    """The metadata of every chunk of this video's transcript already evidence here."""
     result = await db.execute(
         select(EvidenceItem.source_metadata).where(
             EvidenceItem.workspace_id == workspace_id,
@@ -91,13 +83,38 @@ async def _holds_video(db: AsyncSession, workspace_id: uuid.UUID, video_id: str)
             ),
         )
     )
-    held = list(result.scalars())
-    if not held:
-        return False
+    return list(result.scalars())
+
+
+def _held_whole(held: list[dict | None]) -> bool:
+    """
+    Whether the chunks held are the whole transcript. Every chunk records how
+    many chunks its transcript had (#165); one stored before chunks recorded
+    that is taken for the whole video, as every chunk was before.
+    """
     counts = [m.get("chunk_count") if isinstance(m, dict) else None for m in held]
     if any(not isinstance(c, int) for c in counts):
         return True
     return len(held) >= max(counts)
+
+
+async def _fills_its_own_gap(db: AsyncSession, msg: RawMessage, held: list[dict | None]) -> bool:
+    """
+    Whether this link is to ask again for a video held in part, to store the
+    chunks missing from it (#165, #166).
+
+    Only the link that stored those chunks does, and only while its failure is
+    being retried: the retry of the failed message the gap was recorded in, so
+    each time Whisper is paid for the gap is one of that message's attempts
+    (ADR 0005). For every other link a video held in part is held, as it was
+    before #165: or each of them would ask for it again, and pay again, with
+    nothing counting.
+    """
+    if _held_whole(held):
+        return False
+    if not any(isinstance(m, dict) and m.get("linked_from") == msg.stable_id for m in held):
+        return False
+    return await failed_message_service.is_being_retried(db, msg.source_config_id, msg.stable_id)
 
 
 async def _run_in_executor(fn, *args):
@@ -453,13 +470,16 @@ async def _process_youtube_link(
 
     A chunk that fails does not undo the others; once the rest are processed
     the link fails with ChunksFailed, to be recorded and retried (#165). The
-    video is then held in part, not whole, so the retry asks for the transcript
-    again and stores only the chunks missing. That is free from captions; a
+    video is then held in part, and each chunk says which link stored it, so
+    the retry of that link — and no other link — asks for the transcript again
+    and stores only the chunks missing (#166). That is free from captions; a
     video Whisper transcribed is transcribed, and paid for, again: its
     transcript is kept nowhere but in the chunks it became, and the missing
-    chunk is in none of them. ADR 0005's three attempts bound that.
+    chunk is in none of them. Each such payment is one of the failed message's
+    attempts, so ADR 0005's three bound it.
     """
-    if await _holds_video(db, msg.workspace_id, video_id):
+    held = await _held_chunks(db, msg.workspace_id, video_id)
+    if held and not await _fills_its_own_gap(db, msg, held):
         log.debug("Skipping %s: video %s already held", msg.stable_id, video_id)
         return None
 
@@ -471,7 +491,8 @@ async def _process_youtube_link(
         channel=msg.channel,
         timestamp=msg.timestamp,
         source_type=msg.source_type,
-        metadata=msg.metadata,
+        # Which link stored a chunk: the one whose retry may fill the gaps (#166).
+        metadata={**(msg.metadata or {}), "linked_from": msg.stable_id},
     )
     first = None
     failures: list[tuple[str, Exception]] = []
