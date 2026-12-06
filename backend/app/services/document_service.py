@@ -31,7 +31,8 @@ from app.core.content_unavailable import ContentUnavailable
 class FailureReason(str, Enum):
     UNSUPPORTED_TYPE = "unsupported_type"  # not a PDF or a .pptx; legacy .ppt included
     TOO_BIG = "too_big"                    # over DOCUMENT_MAX_BYTES
-    UNREADABLE = "unreadable"              # damaged, not what it claims to be, or encrypted
+    UNREADABLE = "unreadable"              # damaged, cut short, or not what it claims to be
+    ENCRYPTED = "encrypted"                # a PDF that opens only with a password
     TOO_MANY_PAGES = "too_many_pages"      # over DOCUMENT_MAX_PAGES: never truncated
     NO_TEXT_LAYER = "no_text_layer"        # a scan, or slides of pictures: no OCR, no vision
 
@@ -42,8 +43,9 @@ class DocumentNotExtractable(ContentUnavailable):
     failed message shows.
 
     Given up at once (ADR 0012): the same file gives the same answer every
-    time. All but an unreadable one, which may be a download cut short and is
-    retried like any failure.
+    time — an encrypted one included, as nobody here will ever have its
+    password. All but an unreadable one, which may be a download cut short and
+    is retried like any failure.
     """
 
     def __init__(self, reason: FailureReason, message: str):
@@ -180,7 +182,7 @@ def _pdf_pages(path: str | Path, name: str) -> list:
     # read like any other; one that needs a password to open is not.
     if reader.is_encrypted and not reader.decrypt(""):
         raise DocumentNotExtractable(
-            FailureReason.UNREADABLE,
+            FailureReason.ENCRYPTED,
             f"Document {name} is encrypted: it opens only with a password",
         )
     return list(reader.pages)
@@ -191,7 +193,8 @@ def _pdf_page_text(page) -> str:
 
 
 def _pptx_slides(path: str | Path, name: str) -> list:
-    # An encrypted .pptx is not a zip at all, so it fails to open as damaged.
+    # An encrypted .pptx is not a zip at all, so it fails to open as damaged:
+    # unreadable, not encrypted, as nothing tells the two apart.
     return list(Presentation(str(path)).slides)
 
 

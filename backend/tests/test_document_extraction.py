@@ -157,13 +157,15 @@ def test_a_document_with_no_text_to_read_has_no_text_layer(fixture, mime_type):
     assert fixture in str(failure.value)
 
 
-def test_an_encrypted_pdf_is_unreadable():
-    # encrypted.pdf opens only with the password "secret", which nobody gives us.
+def test_an_encrypted_pdf_is_given_up_at_once_not_retried_as_unreadable():
+    # encrypted.pdf opens only with the password "secret", which nobody gives us,
+    # and nobody ever will: retrying it would only fail the same way each time.
     with pytest.raises(DocumentNotExtractable) as failure:
         extract_document(DOCUMENTS / "encrypted.pdf", mime_type=PDF)
 
-    assert failure.value.reason == FailureReason.UNREADABLE
+    assert failure.value.reason == FailureReason.ENCRYPTED
     assert "encrypted" in str(failure.value)
+    assert failure.value.can_never_succeed()
 
 
 @pytest.mark.parametrize("file_name, mime_type, content", [

@@ -188,7 +188,7 @@ class TestADocumentThatCannotBeReadIsAFailedMessage:
     @pytest.mark.parametrize("fixture, file_name, mime_type, reason", [
         ("scanned.pdf", "scanned.pdf", PDF, FailureReason.NO_TEXT_LAYER),
         ("report.pdf", "notes.docx", "application/octet-stream", FailureReason.UNSUPPORTED_TYPE),
-        ("encrypted.pdf", "encrypted.pdf", PDF, FailureReason.UNREADABLE),
+        ("encrypted.pdf", "encrypted.pdf", PDF, FailureReason.ENCRYPTED),
     ])
     async def test_with_its_reason_and_its_file_deleted(
         self, tmp_path, fixture, file_name, mime_type, reason
