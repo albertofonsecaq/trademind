@@ -47,3 +47,8 @@ yfinance==1.7.0
 
 # Phase 11
 stripe==11.4.1
+
+# Documents posted to a source (#158): the text of PDFs and PowerPoints.
+# Not PyMuPDF: it is AGPL.
+pypdf==7.3.0
+python-pptx==1.0.2
