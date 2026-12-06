@@ -557,17 +557,18 @@ async def process_document(
 
     Each section has its own savepoint, as each chunk of a linked video does:
     one failed section must not undo the others, or the next attempt pays for
-    them again. A section that fails is logged and the rest go on; if every
-    section fails, the first failure is raised, so the document is recorded
-    and retried as a whole — its stored sections are skipped then as
-    duplicates. Does not delete the file: whoever downloaded it does.
+    them again. A section that fails is logged and the rest go on; then, if any
+    failed, SectionsFailed is raised, so the document is recorded and retried
+    as a whole (ADR 0005) — its stored sections are skipped then as duplicates,
+    which process_in_savepoint keeps for it. A failure that ends the run is
+    raised at once. Does not delete the file: whoever downloaded it does.
     """
     name = file_name or os.path.basename(path)
     document = await asyncio.to_thread(
         document_service.extract_document, path, mime_type=mime_type, file_name=name
     )
     first: EvidenceItem | None = None
-    failures: list[Exception] = []
+    failures: list[tuple[str, Exception]] = []
     for section in document.sections:
         part = _section_message(msg, document, section, name)
         try:
@@ -580,12 +581,30 @@ async def process_document(
             if is_fatal_for_run(e):
                 raise
             log.error("Pipeline error for %s: %s", part.stable_id, e, exc_info=True)
-            failures.append(e)
+            failures.append((part.stable_id, e))
             continue
         first = first or item
-    if failures and len(failures) == len(document.sections):
-        raise failures[0]
+    if failures:
+        raise SectionsFailed(name, len(document.sections), failures)
     return first
+
+
+class SectionsFailed(Exception):
+    """
+    Some sections of a document failed, after every other was processed. The
+    sections stored are kept (see process_in_savepoint) and the document is
+    recorded as a failed message: retried as a whole, it pays only for the
+    sections that failed. Its message names them, and the first one's error.
+    """
+
+    def __init__(self, file_name: str, total: int, failures: list[tuple[str, Exception]]):
+        first_id, first = failures[0]
+        ids = ", ".join(stable_id.rsplit(":", 1)[-1] for stable_id, _ in failures)
+        super().__init__(
+            f"{len(failures)} of {total} sections of {file_name} failed ({ids}); "
+            f"{first_id.rsplit(':', 1)[-1]}: {type(first).__name__}: {first}"
+        )
+        self.failures = failures
 
 
 def _section_message(
@@ -660,6 +679,29 @@ async def process_message(
         # The connector downloaded it before the pipeline saw it: a duplicate
         # skipped here used to leave its file behind, once per backfilled video (#97).
         discard_download(msg)
+
+
+async def process_in_savepoint(
+    db: AsyncSession, msg: RawMessage, topic_scope: str
+) -> EvidenceItem | None:
+    """
+    process_message in a savepoint of its own, so a failed message undoes only
+    itself and leaves the shared session usable (#2). Every loop over fetched
+    messages comes through here.
+
+    A document some of whose sections failed is the one exception: the
+    savepoint is kept, so the sections it stored stay stored, and then its
+    SectionsFailed is raised for the caller to record the document as failed.
+    """
+    partly: SectionsFailed | None = None
+    async with db.begin_nested():
+        try:
+            item = await process_message(db, msg, topic_scope)
+        except SectionsFailed as e:
+            partly = e
+    if partly is not None:
+        raise partly
+    return item
 
 
 # Where a connector puts the temp file it downloaded a message's media to.
@@ -828,8 +870,7 @@ async def run_fetch_pipeline(
                 # loaded object, including the SourceConfig rows our caller is still
                 # iterating, which then blow up on attribute access (#2). A savepoint
                 # undoes only this message.
-                async with db.begin_nested():
-                    item = await process_message(db, msg, topic_scope)
+                item = await process_in_savepoint(db, msg, topic_scope)
                 if item:
                     count += 1
             except IntegrityError:
@@ -928,8 +969,7 @@ async def _retry_failed_messages(
         row_failed = False
         for msg in msgs:
             try:
-                async with db.begin_nested():
-                    item = await process_message(db, msg, topic_scope)
+                item = await process_in_savepoint(db, msg, topic_scope)
             except IntegrityError:
                 # Stored by something else between the duplicate check and the insert.
                 continue

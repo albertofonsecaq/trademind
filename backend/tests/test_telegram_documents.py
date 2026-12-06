@@ -166,22 +166,95 @@ class TestASectionThatFails:
         relevance_fails_on.append("Page 12")
         db = FakeSession()
 
-        item = await ingestion_pipeline.process_message(
-            db, _document(_downloaded(tmp_path, "report.pdf"), "report.pdf", PDF), "stocks"
-        )
+        with pytest.raises(ingestion_pipeline.SectionsFailed):
+            await ingestion_pipeline.process_message(
+                db, _document(_downloaded(tmp_path, "report.pdf"), "report.pdf", PDF), "stocks"
+            )
 
-        assert item.stable_id == "telegram:@chan:42:document:section_0"
         assert db.savepoints == ["enter", "release", "enter", "rollback"]
+
+    async def test_the_rest_are_read_and_then_the_document_fails(self, tmp_path, relevance_fails_on):
+        # One failed section, and the rest stored, used to be only a line in the
+        # log: the document was never retried and the section was lost (ADR 0005).
+        relevance_fails_on.append("Page 10 says")     # section 0 only
+        db = FakeSession()
+
+        with pytest.raises(ingestion_pipeline.SectionsFailed, match="relevance service unavailable") as failure:
+            await ingestion_pipeline.process_message(
+                db, _document(_downloaded(tmp_path, "report.pdf"), "report.pdf", PDF), "stocks"
+            )
+
+        assert db.savepoints == ["enter", "rollback", "enter", "release"]
+        assert "section_0" in str(failure.value)
+        assert "report.pdf" in str(failure.value)
 
     async def test_when_every_section_fails_the_document_is_a_failed_message(
         self, tmp_path, relevance_fails_on
     ):
         relevance_fails_on.append("Page")
 
-        with pytest.raises(RuntimeError, match="relevance service unavailable"):
+        with pytest.raises(ingestion_pipeline.SectionsFailed, match="relevance service unavailable"):
             await ingestion_pipeline.process_message(
                 FakeSession(), _document(_downloaded(tmp_path, "report.pdf"), "report.pdf", PDF), "stocks"
             )
+
+    async def test_a_failure_that_ends_the_run_is_raised_at_once(self, tmp_path, monkeypatch):
+        import anthropic
+        import httpx
+        monkeypatch.setattr(settings, "DOCUMENT_PDF_SECTION_PAGES", 10)
+        asked: list[str] = []
+
+        async def _on_topic(text, topic_scope):
+            asked.append(text)
+            raise anthropic.AuthenticationError(
+                "invalid x-api-key",
+                response=httpx.Response(401, request=httpx.Request("POST", "https://api.anthropic.com")),
+                body=None,
+            )
+
+        monkeypatch.setattr(ingestion_pipeline.relevance_service, "is_on_topic", _on_topic)
+
+        with pytest.raises(anthropic.AuthenticationError):
+            await ingestion_pipeline.process_message(
+                FakeSession(), _document(_downloaded(tmp_path, "report.pdf"), "report.pdf", PDF), "stocks"
+            )
+        assert len(asked) == 1
+
+    async def test_a_fetch_records_the_document_and_keeps_the_sections_it_stored(
+        self, tmp_path, relevance_fails_on, monkeypatch
+    ):
+        """The fetch's own savepoint around the document is not rolled back: the next
+        attempt finds the stored sections and skips them as duplicates."""
+        from types import SimpleNamespace
+        from app.models.failed_message import FailedMessage
+
+        relevance_fails_on.append("Page 12")
+        document = _document(_downloaded(tmp_path, "report.pdf"), "report.pdf", PDF)
+
+        class _Connector:
+            async def fetch_new(self, position):
+                yield document
+
+            def repaired_position(self):
+                return None
+
+        monkeypatch.setattr(ingestion_pipeline, "_build_connector", lambda source: _Connector())
+        source = SimpleNamespace(
+            id=document.source_config_id, content_filters={"document": True},
+            last_fetched_id=None, last_fetched_item_at=None, platform_connection_id=uuid.uuid4(),
+        )
+        db = FakeSession()
+
+        outcome = await ingestion_pipeline.run_fetch_pipeline(
+            db, source=source, workspace=SimpleNamespace(topic_scope="stocks")
+        )
+
+        assert (outcome.ingested, outcome.failed) == (0, 1)
+        (recorded,) = [r for r in db.added if isinstance(r, FailedMessage)]
+        assert recorded.stable_id == "telegram:@chan:42:document"
+        # The fetch's savepoint, then each section's: section_0 is kept, and
+        # so is the fetch's savepoint around it.
+        assert db.savepoints[:6] == ["enter", "enter", "release", "enter", "rollback", "release"]
 
 
 class TestADocumentThatCannotBeReadIsAFailedMessage:
