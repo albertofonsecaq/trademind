@@ -1096,7 +1096,18 @@ async def _retry_failed_messages(
 
 
 def _refusal_in(exc: BaseException) -> PlatformRefused | None:
-    return exc if isinstance(exc, PlatformRefused) else None
+    """
+    The platform's refusal this failure is or carries: a part of a message —
+    a chunk, a section — refused is carried inside its PartsFailed (#166).
+    """
+    if isinstance(exc, PlatformRefused):
+        return exc
+    if isinstance(exc, PartsFailed):
+        for _, part in exc.failures:
+            refused = _refusal_in(part)
+            if refused is not None:
+                return refused
+    return None
 
 
 def _log_failure(what: str, stable_id: str, exc: BaseException) -> None:
