@@ -6,10 +6,13 @@ Flow by content_type:
   image                   → vision (Sonnet, combined extraction+relevance) → distillation → embed
   video                   → keyframe extraction → vision per frame → combine → distillation → embed
   url                     → fetch content → treat as text from here
+  document                → extract sections → each section as text, its own evidence
 
 All LLM/embedding/transcription calls log usage_events.
 """
 from __future__ import annotations
+import asyncio
+import dataclasses
 import logging
 import os
 import uuid
@@ -41,6 +44,7 @@ from app.services import (
     keyframe_service,
     youtube_transcript,
     failed_message_service,
+    document_service,
 )
 from app.services.usage_service import log_usage_event
 from app.core.config import settings
@@ -491,6 +495,110 @@ async def analyse_video(msg: RawMessage, video_path: str) -> dict:
     )
 
 
+async def _process_telegram_document(
+    db: AsyncSession, msg: RawMessage, topic_scope: str
+) -> EvidenceItem | None:
+    """
+    A file posted to a Telegram channel (#161). The downloaded file is deleted
+    by process_message, whatever happens here.
+    """
+    meta = msg.metadata or {}
+    path = meta.get("document_path")
+    if not path or not os.path.exists(path):
+        return None
+    return await process_document(
+        db, msg, path, topic_scope,
+        mime_type=meta.get("mime_type"), file_name=meta.get("file_name"),
+    )
+
+
+async def process_document(
+    db: AsyncSession,
+    msg: RawMessage,
+    path: str,
+    topic_scope: str,
+    *,
+    mime_type: str | None = None,
+    file_name: str | None = None,
+) -> EvidenceItem | None:
+    """
+    The document at `path`, read into sections, each processed as its own
+    message: relevance, distillation if on topic, its own evidence item of type
+    "document" (#158). Every path a document arrives by comes through here — a
+    file posted to a channel, a link to one — with `msg` the message it arrived
+    in. A section's stable id is `msg.stable_id` + ":section_{n}", so `msg`'s
+    stable id is the document's own, e.g. "telegram:{channel}:{msg_id}:document".
+
+    A document that cannot be read raises DocumentNotExtractable, which the
+    caller records as a failed message with its reason (ADR 0005, 0012).
+
+    Each section has its own savepoint, as each chunk of a linked video does:
+    one failed section must not undo the others, or the next attempt pays for
+    them again. A section that fails is logged and the rest go on; if every
+    section fails, the first failure is raised, so the document is recorded
+    and retried as a whole — its stored sections are skipped then as
+    duplicates. Does not delete the file: whoever downloaded it does.
+    """
+    name = file_name or os.path.basename(path)
+    document = await asyncio.to_thread(
+        document_service.extract_document, path, mime_type=mime_type, file_name=name
+    )
+    first: EvidenceItem | None = None
+    failures: list[Exception] = []
+    for section in document.sections:
+        part = _section_message(msg, document, section, name)
+        try:
+            async with db.begin_nested():
+                item = await _process_section(db, part, topic_scope)
+        except IntegrityError:
+            # Stored by something else between the duplicate check and the insert.
+            continue
+        except Exception as e:
+            if is_fatal_for_run(e):
+                raise
+            log.error("Pipeline error for %s: %s", part.stable_id, e, exc_info=True)
+            failures.append(e)
+            continue
+        first = first or item
+    if failures and len(failures) == len(document.sections):
+        raise failures[0]
+    return first
+
+
+def _section_message(
+    msg: RawMessage,
+    document: document_service.ExtractedDocument,
+    section: document_service.DocumentSection,
+    file_name: str,
+) -> RawMessage:
+    """One section of a document as a message of its own, credited to the message the document came in."""
+    # The temp file is deleted once the document is processed: its path means nothing later.
+    meta = {k: v for k, v in (msg.metadata or {}).items() if k not in _DOWNLOAD_KEYS}
+    return dataclasses.replace(
+        msg,
+        stable_id=f"{msg.stable_id}:section_{section.index}",
+        text=section.text,
+        content_type="document",
+        metadata={
+            **meta,
+            "caption": msg.text,
+            "file_name": file_name,
+            "unit": document.unit,
+            "first": section.first,
+            "last": section.last,
+            "page_count": document.page_count,
+        },
+        fetch_failure=None,
+    )
+
+
+async def _process_section(db: AsyncSession, part: RawMessage, topic_scope: str) -> EvidenceItem | None:
+    if await _is_duplicate(db, part.workspace_id, part.stable_id):
+        log.debug("Skipping duplicate: %s", part.stable_id)
+        return None
+    return await _process_text(db, part, topic_scope)
+
+
 def _video_evidence(msg: RawMessage, **fields) -> EvidenceItem:
     """A Telegram video's evidence: what is the same whether or not it was analysed."""
     # The temp file is deleted once the video is processed: its path means nothing later.
@@ -531,14 +639,20 @@ async def process_message(
         discard_download(msg)
 
 
+# Where a connector puts the temp file it downloaded a message's media to.
+_DOWNLOAD_KEYS = ("video_path", "document_path")
+
+
 def discard_download(msg: RawMessage) -> None:
-    """Delete the temp file a connector downloaded a video to, if there is one."""
-    video_path = (msg.metadata or {}).get("video_path")
-    if video_path and os.path.exists(video_path):
-        try:
-            os.unlink(video_path)
-        except OSError:
-            pass
+    """Delete the temp file a connector downloaded a video or a document to, if there is one."""
+    meta = msg.metadata or {}
+    for key in _DOWNLOAD_KEYS:
+        path = meta.get(key)
+        if path and os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
 
 async def _route(db: AsyncSession, msg: RawMessage, topic_scope: str) -> EvidenceItem | None:
@@ -575,6 +689,8 @@ async def _route(db: AsyncSession, msg: RawMessage, topic_scope: str) -> Evidenc
         return await _process_url(db, msg, topic_scope)
     if ct == "video":
         return await _process_video(db, msg, topic_scope)
+    if ct == "document":
+        return await _process_telegram_document(db, msg, topic_scope)
 
     log.warning("Unknown content_type '%s' for %s — skipping", ct, msg.stable_id)
     return None
@@ -618,9 +734,13 @@ def _content_type_allowed(msg: RawMessage, filters: dict) -> bool:
     """Check whether the message content_type is enabled in the source's filters."""
     mapping = {
         "text": "text", "video_transcript": "video", "youtube_video": "video",
-        "image": "image", "url": "url", "video": "video",
+        "image": "image", "url": "url", "video": "video", "document": "document",
     }
-    return filters.get(mapping.get(msg.content_type, "text"), True)
+    key = mapping.get(msg.content_type, "text")
+    # A source saved before documents existed has no `document` key, and for it
+    # documents are off, as the connector reads it (#161). The other keys keep
+    # their old default: a YouTube source's filters may not name `video`.
+    return bool(filters.get(key, key != "document"))
 
 
 @dataclass(frozen=True)

@@ -183,7 +183,7 @@ class SourceCreateRequest(_ReadsTimestampsAsUtc):
     label: str | None = None
     platform_connection_id: uuid.UUID | None = None
     fetch_cadence: str = "hourly"
-    content_filters: dict = {"text": True, "image": False, "video": False, "url": False}
+    content_filters: dict = {"text": True, "image": False, "video": False, "url": False, "document": False}
     backfill_start_date: datetime | None = None
 
 

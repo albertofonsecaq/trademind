@@ -16,7 +16,7 @@ class EvidenceItem(Base):
     source_config_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("source_configs.id"), nullable=False)
     stable_id: Mapped[str] = mapped_column(String(255), nullable=False)  # "telegram:{chan}:{msg_id}"
     source_type: Mapped[str] = mapped_column(String(50), nullable=False)
-    type: Mapped[str] = mapped_column(String(20), nullable=False)  # text|image|video_transcript|url
+    type: Mapped[str] = mapped_column(String(20), nullable=False)  # text|image|video_transcript|url|document
     content: Mapped[str] = mapped_column(Text, nullable=False)
     confidence: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
     original_language: Mapped[str | None] = mapped_column(String(10), nullable=True)

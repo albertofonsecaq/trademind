@@ -1,6 +1,6 @@
 """
 Telethon-based Telegram connector.
-Supports text, images, URLs, and video messages.
+Supports text, images, URLs, video messages and documents (PDF, PowerPoint).
 Content types are gated by content_filters so media is only downloaded when enabled.
 """
 from __future__ import annotations
@@ -17,6 +17,10 @@ from telethon.sessions import StringSession
 from telethon.tl.types import Message, MessageMediaPhoto, MessageMediaDocument
 
 from app.connectors.base import BaseConnector, FetchPosition, RawMessage, to_aware_utc
+from app.core.config import settings
+from app.core.content_unavailable import ContentUnavailable
+from app.services import document_service
+from app.services.connection_health import credentials_rejected
 
 _URL_RE = re.compile(r'https?://\S+')
 _MAX_VIDEO_BYTES = 100 * 1024 * 1024  # 100 MB
@@ -189,6 +193,56 @@ class TelegramConnector(BaseConnector):
             metadata={**self._base_meta(msg), "video_path": tmp.name},
         )
 
+    # ── document ──────────────────────────────────────────────────────────────
+
+    async def _document_raw(self, client: TelegramClient, msg: Message) -> RawMessage:
+        """
+        A file posted to the channel (#161), downloaded to a temp file the
+        pipeline reads into sections and then deletes. One it will not read —
+        not a PDF or a .pptx, or over the size cap — is handed over as a
+        failure without being downloaded, so it is recorded, not passed over.
+        """
+        document = msg.document
+        file_name = (msg.file.name if msg.file else None) or f"document-{msg.id}"
+        mime_type = getattr(document, "mime_type", None)
+        size = getattr(document, "size", None) or 0
+        meta = {**self._base_meta(msg), "file_name": file_name, "mime_type": mime_type}
+        failure: ContentUnavailable | None = None
+
+        kind = document_service.document_kind(mime_type, file_name)
+        if kind is None:
+            failure = document_service.unsupported_type(file_name, mime_type)
+        elif size > settings.DOCUMENT_MAX_BYTES:
+            failure = document_service.too_big(file_name, size)
+        else:
+            tmp = tempfile.NamedTemporaryFile(suffix=f".{kind}", delete=False)
+            tmp.close()
+            try:
+                await client.download_media(document, tmp.name)
+            except Exception as e:
+                os.unlink(tmp.name)
+                if credentials_rejected(e):
+                    raise
+                failure = ContentUnavailable(
+                    f"Document {file_name} could not be downloaded: {type(e).__name__}: {e}"
+                )
+            else:
+                meta["document_path"] = tmp.name
+
+        return RawMessage(
+            stable_id=f"telegram:{self.channel_identifier}:{msg.id}:document",
+            source_config_id=self.source_config_id,
+            workspace_id=self.workspace_id,
+            text=msg.text or None,   # caption, if any
+            author=self._author(msg),
+            channel=self.channel_identifier,
+            timestamp=self._ts(msg),
+            source_type="telegram",
+            content_type="document",
+            metadata=meta,
+            fetch_failure=failure,
+        )
+
     # ── fetch helpers ─────────────────────────────────────────────────────────
 
     async def _yield_all_types(
@@ -229,6 +283,10 @@ class TelegramConnector(BaseConnector):
                 raw = await self._video_raw(client, msg)
                 if raw:
                     yield raw
+
+        # Document: a file someone posted, not a video, a sticker or a sound
+        if self._want("document") and _is_posted_file(msg):
+            yield await self._document_raw(client, msg)
 
     # ── public interface ──────────────────────────────────────────────────────
 
@@ -298,19 +356,34 @@ class TelegramConnector(BaseConnector):
                     yield raw
 
 
+def _is_posted_file(msg: Message) -> bool:
+    """
+    A document someone posted as a file. Telegram sends videos, GIFs, stickers,
+    voice notes and music as documents too; none of them is one, and recording
+    each as an unsupported document would bury the ones that are.
+    """
+    if not isinstance(msg.media, MessageMediaDocument) or not msg.document:
+        return False
+    if msg.video or msg.video_note or msg.gif or msg.sticker or msg.voice or msg.audio:
+        return False
+    return "video" not in (getattr(msg.document, "mime_type", "") or "")
+
+
 def _message_id(stable_id: str) -> int:
-    """The message id in "telegram:{channel}:{msg_id}[:image|:url:N|:video]"."""
+    """The message id in "telegram:{channel}:{msg_id}[:image|:url:N|:video|:document]"."""
     return int(stable_id.split(":")[2])
 
 
 def _delete_download(raw: RawMessage) -> None:
-    """A video downloaded for a part nobody asked for is not left behind."""
-    path = (raw.metadata or {}).get("video_path")
-    if path and os.path.exists(path):
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+    """A video or document downloaded for a part nobody asked for is not left behind."""
+    meta = raw.metadata or {}
+    for key in ("video_path", "document_path"):
+        path = meta.get(key)
+        if path and os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
 
 # ── dialog listing ────────────────────────────────────────────────────────────

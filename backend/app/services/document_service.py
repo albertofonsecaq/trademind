@@ -92,17 +92,10 @@ def extract_document(
     name = file_name or Path(path).name
     kind = document_kind(mime_type, name)
     if kind is None:
-        raise DocumentNotExtractable(
-            FailureReason.UNSUPPORTED_TYPE,
-            f"Unsupported document type: {name} ({mime_type or 'no mime type'}); "
-            "only PDF and PowerPoint .pptx are read",
-        )
+        raise unsupported_type(name, mime_type)
     size = os.path.getsize(path)
     if size > settings.DOCUMENT_MAX_BYTES:
-        raise DocumentNotExtractable(
-            FailureReason.TOO_BIG,
-            f"Document {name} is {_mb(size)}, over the {_mb(settings.DOCUMENT_MAX_BYTES)} limit",
-        )
+        raise too_big(name, size)
     if kind == "pdf":
         unit, section_size = "page", settings.DOCUMENT_PDF_SECTION_PAGES
         open_pages, text_of = _pdf_pages, _pdf_page_text
@@ -155,6 +148,26 @@ def document_kind(mime_type: str | None, file_name: str) -> str | None:
     if mime in _KIND_BY_MIME:
         return _KIND_BY_MIME[mime]
     return _KIND_BY_EXTENSION.get(Path(file_name).suffix.lower())
+
+
+def unsupported_type(name: str, mime_type: str | None) -> DocumentNotExtractable:
+    """
+    Why a document of this type is not read. Also for a connector that can
+    tell before downloading it, so nothing is downloaded to be turned away.
+    """
+    return DocumentNotExtractable(
+        FailureReason.UNSUPPORTED_TYPE,
+        f"Unsupported document type: {name} ({mime_type or 'no mime type'}); "
+        "only PDF and PowerPoint .pptx are read",
+    )
+
+
+def too_big(name: str, size: int) -> DocumentNotExtractable:
+    """Why a document this size is not read; as unsupported_type, for a connector too."""
+    return DocumentNotExtractable(
+        FailureReason.TOO_BIG,
+        f"Document {name} is {_mb(size)}, over the {_mb(settings.DOCUMENT_MAX_BYTES)} limit",
+    )
 
 
 def _mb(size: int) -> str:

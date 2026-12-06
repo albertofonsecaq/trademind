@@ -19,7 +19,7 @@ class SourceConfig(Base):
     label: Mapped[str | None] = mapped_column(String(255), nullable=True)
     fetch_cadence: Mapped[str] = mapped_column(String(20), nullable=False, default="hourly")
     # {text: true, image: false, video: false, url: false}
-    content_filters: Mapped[dict] = mapped_column(JSONB, nullable=False, default=lambda: {"text": True, "image": False, "video": False, "url": False})
+    content_filters: Mapped[dict] = mapped_column(JSONB, nullable=False, default=lambda: {"text": True, "image": False, "video": False, "url": False, "document": False})
     backfill_start_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Paused only stops future fetching; the cursor below is left untouched.
     is_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa_false())
