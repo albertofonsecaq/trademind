@@ -406,6 +406,22 @@ class TestTheConnectorHandsOverADocument:
         assert await _fetched(c) == []
         assert c.fake_client.downloads == []
 
+    @pytest.mark.parametrize("file_name, mime_type", [
+        ("chart.png", "image/png"),          # a picture sent as a file, uncompressed
+        ("chart.jpg", "image/jpeg"),
+        ("chart.webp", "image/webp"),        # not a sticker: no sticker attribute
+        ("clip.mov", "video/quicktime"),     # no video attribute either
+        ("track.mp3", "audio/mpeg"),         # nor an audio one
+    ])
+    async def test_not_for_a_picture_a_clip_or_a_sound_sent_as_a_file(self, file_name, mime_type):
+        # Media the other filters are for: recorded as unsupported documents,
+        # they would bury the documents that are.
+        msg = _telegram_document(42, file_name, mime_type, size=2000)
+        c = _connector({"document": True}, [msg], {42: DOCUMENTS / "report.pdf"})
+
+        assert await _fetched(c) == []
+        assert c.fake_client.downloads == []
+
     async def test_over_the_size_cap_it_is_a_failure_and_never_downloaded(self, monkeypatch):
         monkeypatch.setattr(settings, "DOCUMENT_MAX_BYTES", 1000)
         msg = _telegram_document(42, "huge.pdf", PDF, size=1001)

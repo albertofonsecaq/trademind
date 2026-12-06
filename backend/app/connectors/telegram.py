@@ -359,14 +359,20 @@ class TelegramConnector(BaseConnector):
 def _is_posted_file(msg: Message) -> bool:
     """
     A document someone posted as a file. Telegram sends videos, GIFs, stickers,
-    voice notes and music as documents too; none of them is one, and recording
-    each as an unsupported document would bury the ones that are.
+    voice notes and music as documents too, and a picture sent as a file; none
+    of them is one, and recording each as an unsupported document would bury
+    the ones that are. Known by their attributes, or else by their mime type.
     """
     if not isinstance(msg.media, MessageMediaDocument) or not msg.document:
         return False
     if msg.video or msg.video_note or msg.gif or msg.sticker or msg.voice or msg.audio:
         return False
-    return "video" not in (getattr(msg.document, "mime_type", "") or "")
+    mime_type = (getattr(msg.document, "mime_type", "") or "").lower()
+    return not mime_type.startswith(_MEDIA_MIME_PREFIXES)
+
+
+# Media, not documents, whatever file they arrive as.
+_MEDIA_MIME_PREFIXES = ("image/", "video/", "audio/")
 
 
 def _message_id(stable_id: str) -> int:
